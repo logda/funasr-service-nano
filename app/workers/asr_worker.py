@@ -11,6 +11,8 @@ import threading
 import time
 from typing import Optional
 
+import redis.exceptions
+
 from app.core.config import settings
 from app.core.metrics import TASKS_COMPLETED, TASKS_FAILED, TASKS_RETRIED
 from app.services import task_store
@@ -143,6 +145,15 @@ class WorkerPool:
         while not self._stop.is_set():
             try:
                 task_id = task_store.claim(self.client, self.instance_id)
+            except redis.exceptions.ResponseError as exc:
+                # NOGROUP（组被删/FLUSHDB/建组前消息）：幂等建组自愈；文案各实现不一，一律尝试
+                logger.warning(f"[worker] claim ResponseError，尝试自愈建组: {exc}")
+                try:
+                    task_store.ensure_group(self.client)
+                except Exception as heal_exc:
+                    logger.warning(f"[worker] 自愈建组失败（下轮重试）: {heal_exc}")
+                self._stop.wait(1)
+                continue
             except Exception as exc:
                 logger.error(f"[worker] claim 异常: {exc}")
                 self._stop.wait(1)  # Redis 抖动退避
@@ -164,7 +175,11 @@ class WorkerPool:
                 logger.error(f"[reaper] 异常（不退出）: {exc}")
 
     def start(self) -> None:
-        task_store.ensure_group(self.client)
+        try:
+            task_store.ensure_group(self.client)
+        except Exception as exc:
+            # Redis 启动期不可达不应崩溃；worker 循环遇 NOGROUP 会自愈建组
+            logger.warning(f"[pool] ensure_group 失败（worker 将自愈）: {exc}")
         for i in range(settings.MAX_CONCURRENT_TASKS):
             t = threading.Thread(target=self._worker_loop, name=f"worker-{i}", daemon=True)
             t.start()

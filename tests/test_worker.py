@@ -179,3 +179,39 @@ def test_pool_stop_timeout_leaves_processing(r, monkeypatch, tmp_path):
     finally:
         release.set()  # 放行卡住的 worker 线程
         pool.stop(timeout=3)
+
+
+# ===== Final review I2: 启动容错 + NOGROUP 自愈 =====
+
+
+def test_pool_start_tolerates_redis_down(r, monkeypatch):
+    import redis.exceptions
+
+    def _down(client):
+        raise redis.exceptions.ConnectionError("redis down at boot")
+
+    monkeypatch.setattr(task_store, "ensure_group", _down)
+    pool = asr_worker.WorkerPool("inst-boot", client=r)
+    pool.start()  # Redis 启动期不可达不应让进程崩溃
+    try:
+        assert len(pool._threads) == task_store.settings.MAX_CONCURRENT_TASKS + 1
+    finally:
+        pool.stop(timeout=2)
+
+
+def test_worker_loop_heals_nogroup(r):
+    pool = asr_worker.WorkerPool("inst-heal", client=r)  # 故意不建组
+    t = threading.Thread(target=pool._worker_loop, daemon=True)
+    t.start()
+    deadline = time.monotonic() + 3
+    healed = False
+    while time.monotonic() < deadline:
+        try:
+            r.xinfo_groups(task_store.settings.STREAM_KEY)
+            healed = True
+            break
+        except Exception:
+            time.sleep(0.05)
+    pool._stop.set()
+    t.join(timeout=6)
+    assert healed, "claim 遇 NOGROUP 应自愈建组（组被删/FLUSHDB 后恢复）"
