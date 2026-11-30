@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import time
 
 import fakeredis
 import fakeredis.aioredis
@@ -144,3 +145,83 @@ def test_expired_terminal_task_query_404_semantics(r):
     task_store.complete(r, tid, {"text": "x"})
     r.delete(f"task:{tid}")  # 模拟 TTL 到期
     assert task_store.get(r, tid) is None  # API 层据此 404
+
+
+# ===== Task 4: fail_or_retry / renew / reap =====
+
+
+def test_retryable_requeues_and_increments(r):
+    tid = _pending(r)
+    task_store.claim(r, "inst-a")
+    task_store.fail_or_retry(r, tid, "timeout", retryable=True)
+    h = task_store.get(r, tid)
+    assert h["status"] == "pending" and h["retry_count"] == "1"
+    assert r.xlen(settings.STREAM_KEY) == 2  # 重入队
+    assert task_store.claim(r, "inst-b") == tid  # 旧消息已 XACK，新消息可领
+
+
+def test_non_retryable_fails_immediately(r):
+    tid = _pending(r)
+    task_store.claim(r, "inst-a")
+    task_store.fail_or_retry(r, tid, "404 not found", retryable=False)
+    h = task_store.get(r, tid)
+    assert h["status"] == "failed" and h["retry_count"] == "0"
+    assert h["error"] == "404 not found"
+    assert 0 < r.ttl(f"task:{tid}") <= settings.TASK_TTL_SEC
+
+
+def test_poison_task_exhausts_retries(r):
+    tid = _pending(r)
+    task_store.claim(r, "inst-a")
+    for _ in range(settings.MAX_RETRIES):
+        task_store.fail_or_retry(r, tid, "boom", retryable=True)
+        task_store.claim(r, "inst-a")
+    task_store.fail_or_retry(r, tid, "boom", retryable=True)
+    assert task_store.get(r, tid)["status"] == "failed"
+
+
+def test_reap_reclaims_idle_and_counts_retry(r):
+    tid = _pending(r)
+    task_store.claim(r, "inst-dead")
+    time.sleep(0.02)  # 保证 idle > 0
+    n = task_store.reap(r, "inst-live", idle_sec=0)
+    assert n == 1
+    h = task_store.get(r, tid)
+    assert h["status"] == "pending" and h["retry_count"] == "1"
+    assert task_store.claim(r, "inst-live") == tid
+
+
+def test_reap_skips_terminal(r):
+    tid = _pending(r)
+    task_store.claim(r, "inst-a")
+    task_store.complete(r, tid, {"text": "x"})
+    assert task_store.reap(r, "inst-live", idle_sec=0) == 0
+
+
+def test_reap_poison_exhausts_to_failed(r):
+    tid = _pending(r)
+    for _ in range(settings.MAX_RETRIES + 1):
+        task_store.claim(r, "inst-dead")
+        time.sleep(0.01)
+        task_store.reap(r, "inst-live", idle_sec=0)
+    h = task_store.get(r, tid)
+    assert h["status"] == "failed" and h["error"] == "Reclaimed after worker timeout"
+
+
+def test_renew_refreshes_idle(r):
+    tid = _pending(r)
+    task_store.claim(r, "inst-a")
+    before = task_store.get(r, tid)["updated_at"]
+    time.sleep(0.1)
+    task_store.renew(r, tid, "inst-a")
+    entries = r.xpending_range(settings.STREAM_KEY, settings.CONSUMER_GROUP, "-", "+", 10)
+    assert entries[0]["time_since_delivered"] < 100  # idle 已重置
+    assert task_store.get(r, tid)["updated_at"] != before
+
+
+def test_pending_depth(r):
+    tid = _pending(r)
+    assert task_store.pending_depth(r) == 1
+    task_store.claim(r, "inst-a")
+    task_store.complete(r, tid, {})
+    assert task_store.pending_depth(r) == 1  # XACK 不删消息，长度由 XTRIM 控制

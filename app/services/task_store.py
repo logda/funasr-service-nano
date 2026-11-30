@@ -161,3 +161,107 @@ def complete(client, task_id: str, result: dict) -> None:
     client.expire(key, settings.TASK_TTL_SEC)
     if msg_id:
         client.xack(settings.STREAM_KEY, settings.CONSUMER_GROUP, msg_id)
+
+
+# Lua 原子 retry/fail：XACK 旧消息 + 状态写入 +（重试时）XADD 重入队同脚本。
+# KEYS[1]=stream, KEYS[2]=hash；ARGV = task_id, error, retryable("1"/"0"), ttl, now, group名。
+_RETRY_LUA = """
+local h = redis.call('HGETALL', KEYS[2])
+if #h == 0 then return 0 end
+local m = {}
+for i = 1, #h, 2 do m[h[i]] = h[i+1] end
+local rc = tonumber(m['retry_count'] or '0')
+local mx = tonumber(m['max_retries'] or '0')
+if m['msg_id'] ~= '' then
+  redis.call('XACK', KEYS[1], ARGV[6], m['msg_id'])
+end
+if ARGV[3] == '1' and rc < mx then
+  redis.call('HINCRBY', KEYS[2], 'retry_count', 1)
+  redis.call('HSET', KEYS[2], 'status', 'pending', 'error', ARGV[2],
+             'updated_at', ARGV[5], 'msg_id', '')
+  redis.call('XADD', KEYS[1], '*', 'task_id', ARGV[1])
+else
+  redis.call('HSET', KEYS[2], 'status', 'failed', 'error', ARGV[2], 'updated_at', ARGV[5])
+  redis.call('EXPIRE', KEYS[2], tonumber(ARGV[4]))
+end
+return 1
+"""
+
+
+def fail_or_retry(client, task_id: str, error: str, retryable: bool) -> None:
+    """可重试且未耗尽 → retry_count+1 重置 pending 重入队；否则终态 failed + TTL。"""
+    client.eval(
+        _RETRY_LUA,
+        2,
+        settings.STREAM_KEY,
+        task_key(task_id),
+        task_id,
+        error,
+        "1" if retryable else "0",
+        str(settings.TASK_TTL_SEC),
+        str(time.time()),
+        settings.CONSUMER_GROUP,
+    )
+
+
+def renew(client, task_id: str, instance_id: str) -> None:
+    """在途续租：HSET updated_at + XCLAIM JUSTID 刷新消息 idle，防被误回收。"""
+    key = task_key(task_id)
+    msg_id = client.hget(key, "msg_id") or ""
+    client.hset(key, "updated_at", str(time.time()))
+    if msg_id:
+        client.xclaim(
+            settings.STREAM_KEY,
+            settings.CONSUMER_GROUP,
+            instance_id,
+            min_idle_time=0,
+            message_ids=[msg_id],
+            justid=True,
+        )
+
+
+STREAM_MAXLEN_APPROX = 10000
+
+
+def reap(client, instance_id: str, idle_sec: int) -> int:
+    """回收 idle 超阈值的在途消息（5.0 兼容：XPENDING 扩展形式 + 客户端过滤 + XCLAIM）。
+
+    回收计入 retry_count（毒任务熔断）；顺带 XTRIM MAXLEN ~ 控制 Stream 长度。
+    """
+    entries = client.xpending_range(
+        settings.STREAM_KEY, settings.CONSUMER_GROUP, "-", "+", 100
+    )
+    threshold_ms = idle_sec * 1000
+    stale = [e for e in entries if e["time_since_delivered"] > threshold_ms]
+    reclaimed = 0
+    for e in stale:
+        msg_id = e["message_id"]
+        claimed = client.xclaim(
+            settings.STREAM_KEY,
+            settings.CONSUMER_GROUP,
+            instance_id,
+            min_idle_time=threshold_ms,
+            message_ids=[msg_id],
+        )
+        if not claimed:
+            continue  # 其它实例已抢先回收（XCLAIM 原子）
+        _cid, payload = claimed[0]
+        task_id = payload.get("task_id", "")
+        h = get(client, task_id)
+        if h is None:
+            client.xack(settings.STREAM_KEY, settings.CONSUMER_GROUP, msg_id)
+            continue
+        if h["status"] in ("completed", "failed"):
+            client.xack(settings.STREAM_KEY, settings.CONSUMER_GROUP, msg_id)
+            continue
+        # 让 fail_or_retry 的 XACK 指向被回收的消息
+        client.hset(task_key(task_id), "msg_id", msg_id)
+        fail_or_retry(client, task_id, "Reclaimed after worker timeout", retryable=True)
+        reclaimed += 1
+    client.xtrim(settings.STREAM_KEY, maxlen=STREAM_MAXLEN_APPROX, approximate=True)
+    return reclaimed
+
+
+def pending_depth(client) -> int:
+    """Stream 长度（含已 ACK 未裁剪消息），metrics/观测用。"""
+    return client.xlen(settings.STREAM_KEY)
