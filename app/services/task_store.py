@@ -149,31 +149,51 @@ def claim(client, instance_id: str) -> str | None:
     return task_id
 
 
-def complete(client, task_id: str, result: dict) -> None:
-    """终态写入：HSET completed+result → EXPIRE（仅终态设 TTL）→ XACK。"""
-    key = task_key(task_id)
-    msg_id = client.hget(key, "msg_id") or ""
-    client.hset(
-        key,
-        mapping={
-            "status": "completed",
-            "result": json.dumps(result, ensure_ascii=False),
-            "updated_at": str(time.time()),
-        },
+# Lua 原子 complete：fencing 校验（processing + msg_id 匹配）→ HSET 终态 → EXPIRE → XACK+XDEL。
+# 任务被 reap 回收重派后，原 worker 持旧 msg_id 写入为空操作，不破坏新处理者状态。
+# KEYS[1]=stream, KEYS[2]=hash；ARGV = result_json, msg_id fencing(空=不校验), now, ttl, group名。
+_COMPLETE_LUA = """
+local h = redis.call('HGETALL', KEYS[2])
+if #h == 0 then return 0 end
+local m = {}
+for i = 1, #h, 2 do m[h[i]] = h[i+1] end
+if m['status'] ~= 'processing' then return 0 end
+if ARGV[2] ~= '' and m['msg_id'] ~= ARGV[2] then return 0 end
+redis.call('HSET', KEYS[2], 'status', 'completed', 'result', ARGV[1], 'updated_at', ARGV[3])
+redis.call('EXPIRE', KEYS[2], tonumber(ARGV[4]))
+if m['msg_id'] ~= '' then
+  redis.call('XACK', KEYS[1], ARGV[5], m['msg_id'])
+  redis.call('XDEL', KEYS[1], m['msg_id'])
+end
+return 1
+"""
+
+
+def complete(client, task_id: str, result: dict, msg_id: str = "") -> bool:
+    """终态写入（仅 processing 且 msg_id 匹配）；返回是否实际写入。"""
+    ret = client.eval(
+        _COMPLETE_LUA,
+        2,
+        settings.STREAM_KEY,
+        task_key(task_id),
+        json.dumps(result, ensure_ascii=False),
+        msg_id,
+        str(time.time()),
+        str(settings.TASK_TTL_SEC),
+        settings.CONSUMER_GROUP,
     )
-    client.expire(key, settings.TASK_TTL_SEC)
-    if msg_id:
-        client.xack(settings.STREAM_KEY, settings.CONSUMER_GROUP, msg_id)
-        client.xdel(settings.STREAM_KEY, msg_id)
+    return bool(ret)
 
 
-# Lua 原子 retry/fail：XACK 旧消息 + 状态写入 +（重试时）XADD 重入队同脚本。
-# KEYS[1]=stream, KEYS[2]=hash；ARGV = task_id, error, retryable("1"/"0"), ttl, now, group名。
+# Lua 原子 retry/fail：fencing 校验 + XACK/XDEL 旧消息 + 状态写入 +（重试时）XADD 重入队同脚本。
+# KEYS[1]=stream, KEYS[2]=hash；ARGV = task_id, error, retryable("1"/"0"), ttl, now, group名, msg_id fencing(空=不校验)。
 _RETRY_LUA = """
 local h = redis.call('HGETALL', KEYS[2])
 if #h == 0 then return 0 end
 local m = {}
 for i = 1, #h, 2 do m[h[i]] = h[i+1] end
+if m['status'] ~= 'processing' then return 0 end
+if ARGV[7] ~= '' and m['msg_id'] ~= ARGV[7] then return 0 end
 local rc = tonumber(m['retry_count'] or '0')
 local mx = tonumber(m['max_retries'] or '0')
 if m['msg_id'] ~= '' then
@@ -193,9 +213,12 @@ return 1
 """
 
 
-def fail_or_retry(client, task_id: str, error: str, retryable: bool) -> None:
-    """可重试且未耗尽 → retry_count+1 重置 pending 重入队；否则终态 failed + TTL。"""
-    client.eval(
+def fail_or_retry(client, task_id: str, error: str, retryable: bool, msg_id: str = "") -> bool:
+    """可重试且未耗尽 → retry_count+1 重置 pending 重入队；否则终态 failed + TTL。
+
+    fencing：仅 processing 且 msg_id 匹配才写入；返回是否实际写入。
+    """
+    ret = client.eval(
         _RETRY_LUA,
         2,
         settings.STREAM_KEY,
@@ -206,23 +229,39 @@ def fail_or_retry(client, task_id: str, error: str, retryable: bool) -> None:
         str(settings.TASK_TTL_SEC),
         str(time.time()),
         settings.CONSUMER_GROUP,
+        msg_id,
     )
+    return bool(ret)
 
 
-def renew(client, task_id: str, instance_id: str) -> None:
-    """在途续租：HSET updated_at + XCLAIM JUSTID 刷新消息 idle，防被误回收。"""
-    key = task_key(task_id)
-    msg_id = client.hget(key, "msg_id") or ""
-    client.hset(key, "updated_at", str(time.time()))
-    if msg_id:
-        client.xclaim(
-            settings.STREAM_KEY,
-            settings.CONSUMER_GROUP,
-            instance_id,
-            min_idle_time=0,
-            message_ids=[msg_id],
-            justid=True,
-        )
+# Lua 原子 renew：仅 owner（worker_id 匹配且 processing）可续租，防被回收后原 worker 抢回消息。
+# KEYS[1]=stream, KEYS[2]=hash；ARGV = instance_id, now, group名。
+_RENEW_LUA = """
+local h = redis.call('HGETALL', KEYS[2])
+if #h == 0 then return 0 end
+local m = {}
+for i = 1, #h, 2 do m[h[i]] = h[i+1] end
+if m['status'] ~= 'processing' or m['worker_id'] ~= ARGV[1] then return 0 end
+redis.call('HSET', KEYS[2], 'updated_at', ARGV[2])
+if m['msg_id'] ~= '' then
+  redis.call('XCLAIM', KEYS[1], ARGV[3], ARGV[1], 0, m['msg_id'], 'JUSTID')
+end
+return 1
+"""
+
+
+def renew(client, task_id: str, instance_id: str) -> bool:
+    """在途续租：HSET updated_at + XCLAIM JUSTID 刷新消息 idle；非 owner 空操作。"""
+    ret = client.eval(
+        _RENEW_LUA,
+        2,
+        settings.STREAM_KEY,
+        task_key(task_id),
+        instance_id,
+        str(time.time()),
+        settings.CONSUMER_GROUP,
+    )
+    return bool(ret)
 
 
 STREAM_MAXLEN_APPROX = 10000
@@ -261,9 +300,9 @@ def reap(client, instance_id: str, idle_sec: int) -> int:
             client.xack(settings.STREAM_KEY, settings.CONSUMER_GROUP, msg_id)
             client.xdel(settings.STREAM_KEY, msg_id)
             continue
-        # 让 fail_or_retry 的 XACK 指向被回收的消息
+        # 让 fail_or_retry 的 XACK 指向被回收的消息（fencing token 一并传入）
         client.hset(task_key(task_id), "msg_id", msg_id)
-        fail_or_retry(client, task_id, "Reclaimed after worker timeout", retryable=True)
+        fail_or_retry(client, task_id, "Reclaimed after worker timeout", retryable=True, msg_id=msg_id)
         reclaimed += 1
     client.xtrim(settings.STREAM_KEY, maxlen=STREAM_MAXLEN_APPROX, approximate=True)
     return reclaimed

@@ -224,7 +224,53 @@ def test_pending_depth(r):
     assert task_store.pending_depth(r) == 1
     task_store.claim(r, "inst-a")
     task_store.complete(r, tid, {})
-    assert task_store.pending_depth(r) == 0  # 未ACK数：complete 后积压回落
+    assert task_store.pending_depth(r) == 0  # 未处理数：complete 后积压回落
+
+
+# ===== Final review I3: fencing（msg_id/worker_id/status 校验，防被回收任务原 worker 破坏新状态） =====
+
+
+def _reassigned(r):
+    """任务超时被回收并重派给 inst-b：返回 (tid, 原 inst-a 的 msg_id)。"""
+    tid = _pending(r)
+    task_store.claim(r, "inst-a")
+    old_msg = task_store.get(r, tid)["msg_id"]
+    task_store.fail_or_retry(r, tid, "reclaimed", retryable=True, msg_id=old_msg)
+    task_store.claim(r, "inst-b")
+    return tid, old_msg
+
+
+def test_complete_with_stale_msg_id_is_noop(r):
+    tid, old_msg = _reassigned(r)
+    ok = task_store.complete(r, tid, {"text": "stale"}, msg_id=old_msg)
+    assert not ok
+    h = task_store.get(r, tid)
+    assert h["status"] == "processing" and h["worker_id"] == "inst-b" and h["result"] == ""
+
+
+def test_fail_or_retry_with_stale_msg_id_is_noop(r):
+    tid, old_msg = _reassigned(r)
+    ok = task_store.fail_or_retry(r, tid, "late failure", retryable=False, msg_id=old_msg)
+    assert not ok
+    h = task_store.get(r, tid)
+    assert h["status"] == "processing" and h["retry_count"] == "1"
+
+
+def test_complete_requires_processing(r):
+    tid = _pending(r)  # 未 claim（pending）
+    ok = task_store.complete(r, tid, {"text": "x"})
+    assert not ok
+    assert task_store.get(r, tid)["status"] == "pending"
+
+
+def test_renew_only_by_owner(r):
+    tid = _pending(r)
+    task_store.claim(r, "inst-a")
+    before = task_store.get(r, tid)["updated_at"]
+    time.sleep(0.05)
+    ok = task_store.renew(r, tid, "inst-b")
+    assert not ok
+    assert task_store.get(r, tid)["updated_at"] == before
 
 
 def test_backlog_frees_after_completion(r, monkeypatch):

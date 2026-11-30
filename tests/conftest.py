@@ -93,12 +93,12 @@ def seed_task(fake_r):
     def _seed(status="pending", language="zh", result=None, error=None):
         task_store.ensure_group(fake_r)
         tid = task_store.submit(fake_r, {"file_url": "https://x/a.wav", "language": language})
-        if status == "processing":
-            # Stream FIFO：可能先领到同测试早先种子的消息，循环直到目标
+        if status in ("processing", "completed", "failed"):
+            # 终态写入有 fencing（仅 processing）；Stream FIFO 可能先领到早先种子，循环直到目标
             for _ in range(10):
                 if task_store.claim(fake_r, "seed-inst") == tid:
                     break
-        elif status == "completed":
+        if status == "completed":
             task_store.complete(
                 fake_r,
                 tid,

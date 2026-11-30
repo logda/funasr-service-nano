@@ -190,7 +190,8 @@ def test_graceful_stop_no_stuck_processing(real_redis, monkeypatch):
     pool_a2.start()
     _wait_statuses(real_redis, [t2], "processing", timeout=10)
     pool_a2.stop(timeout=0)  # 立即返回，不 XACK
-    assert task_store.get(real_redis, t2)["status"] == "processing"
+    # 不变量：未被停机池完成（processing；负载下本池 reaper 可能已回收为 pending）
+    assert task_store.get(real_redis, t2)["status"] in ("processing", "pending")
     monkeypatch.setattr(asr_worker, "transcribe_local", lambda p, hotword=None, language=None: _NANO)
     pool_b = asr_worker.WorkerPool("inst-b", client=real_redis)
     pool_b.start()
