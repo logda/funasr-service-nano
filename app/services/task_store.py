@@ -1,8 +1,8 @@
 """Redis 任务层（架构 §4.5）：Hash 唯一事实源 + Streams 消费者组。
 
 Redis 5.0.0 standalone 兼容约束：仅使用 5.0 命令集（XREADGROUP/XPENDING 扩展形式/
-XCLAIM/XADD/XGROUP CREATE MKSTREAM/EVAL/XTRIM MAXLEN ~），RESP2 协议。
-守护规则：XADD 一律在状态写入之后、同一 Lua 脚本内；TTL 只设终态。
+XCLAIM/XADD/XGROUP CREATE MKSTREAM/EVAL/XTRIM MAXLEN ~/XDEL），RESP2 协议。
+守护规则：XADD 一律在状态写入之后、同一 Lua 脚本内；TTL 只设终态；ACK 必伴 XDEL。
 """
 
 import json
@@ -37,6 +37,8 @@ def async_client() -> aioredis.Redis:
 
 
 # Lua 原子 submit：积压检查 + HSET + XADD 同脚本，杜绝双写断裂（架构 §8.2 风险 13）。
+# XLEN 即未处理工作数（pending+processing）：终态/幽灵消息一律 XACK+XDEL，
+# 否则已ACK消息只增不减，累计 MAX_PENDING_TASKS 后永久 429。
 # KEYS[1]=stream, KEYS[2]=task hash；ARGV[1]=max_pending, ARGV[2]=task_id，其后 field/value 对。
 _SUBMIT_LUA = """
 if redis.call('XLEN', KEYS[1]) >= tonumber(ARGV[1]) then
@@ -131,8 +133,9 @@ def claim(client, instance_id: str) -> str | None:
     task_id = payload.get("task_id", "")
     key = task_key(task_id)
     if not client.exists(key):
-        logger.warning(f"[claim] ghost message {msg_id} (task {task_id} missing), acked")
+        logger.warning(f"[claim] ghost message {msg_id} (task {task_id} missing), acked+del")
         client.xack(settings.STREAM_KEY, settings.CONSUMER_GROUP, msg_id)
+        client.xdel(settings.STREAM_KEY, msg_id)
         return None
     client.hset(
         key,
@@ -161,6 +164,7 @@ def complete(client, task_id: str, result: dict) -> None:
     client.expire(key, settings.TASK_TTL_SEC)
     if msg_id:
         client.xack(settings.STREAM_KEY, settings.CONSUMER_GROUP, msg_id)
+        client.xdel(settings.STREAM_KEY, msg_id)
 
 
 # Lua 原子 retry/fail：XACK 旧消息 + 状态写入 +（重试时）XADD 重入队同脚本。
@@ -174,6 +178,7 @@ local rc = tonumber(m['retry_count'] or '0')
 local mx = tonumber(m['max_retries'] or '0')
 if m['msg_id'] ~= '' then
   redis.call('XACK', KEYS[1], ARGV[6], m['msg_id'])
+  redis.call('XDEL', KEYS[1], m['msg_id'])
 end
 if ARGV[3] == '1' and rc < mx then
   redis.call('HINCRBY', KEYS[2], 'retry_count', 1)
@@ -250,9 +255,11 @@ def reap(client, instance_id: str, idle_sec: int) -> int:
         h = get(client, task_id)
         if h is None:
             client.xack(settings.STREAM_KEY, settings.CONSUMER_GROUP, msg_id)
+            client.xdel(settings.STREAM_KEY, msg_id)
             continue
         if h["status"] in ("completed", "failed"):
             client.xack(settings.STREAM_KEY, settings.CONSUMER_GROUP, msg_id)
+            client.xdel(settings.STREAM_KEY, msg_id)
             continue
         # 让 fail_or_retry 的 XACK 指向被回收的消息
         client.hset(task_key(task_id), "msg_id", msg_id)
@@ -263,7 +270,7 @@ def reap(client, instance_id: str, idle_sec: int) -> int:
 
 
 def pending_depth(client) -> int:
-    """Stream 长度（含已 ACK 未裁剪消息），metrics/观测用。"""
+    """未处理消息数（pending+processing）；终态即 XACK+XDEL，XLEN 不残留。"""
     return client.xlen(settings.STREAM_KEY)
 
 

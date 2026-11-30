@@ -156,7 +156,7 @@ def test_retryable_requeues_and_increments(r):
     task_store.fail_or_retry(r, tid, "timeout", retryable=True)
     h = task_store.get(r, tid)
     assert h["status"] == "pending" and h["retry_count"] == "1"
-    assert r.xlen(settings.STREAM_KEY) == 2  # 重入队
+    assert r.xlen(settings.STREAM_KEY) == 1  # 旧消息 XACK+XDEL，新消息重入队
     assert task_store.claim(r, "inst-b") == tid  # 旧消息已 XACK，新消息可领
 
 
@@ -224,4 +224,15 @@ def test_pending_depth(r):
     assert task_store.pending_depth(r) == 1
     task_store.claim(r, "inst-a")
     task_store.complete(r, tid, {})
-    assert task_store.pending_depth(r) == 1  # XACK 不删消息，长度由 XTRIM 控制
+    assert task_store.pending_depth(r) == 0  # 未ACK数：complete 后积压回落
+
+
+def test_backlog_frees_after_completion(r, monkeypatch):
+    """C1 回归：积压按未ACK数计，终态后名额释放，不会累计永久 429。"""
+    monkeypatch.setattr(settings, "MAX_PENDING_TASKS", 1)
+    task_store.ensure_group(r)
+    tid = task_store.submit(r, _fields())
+    task_store.claim(r, "inst-a")
+    task_store.complete(r, tid, {"text": "x"})
+    tid2 = task_store.submit(r, _fields())  # XLEN 仍为 1，但积压已释放
+    assert task_store.get(r, tid2)["status"] == "pending"

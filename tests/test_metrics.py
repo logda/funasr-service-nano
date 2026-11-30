@@ -43,7 +43,7 @@ def test_submit_increments_and_depth(client, auth_headers):
     m = client.get("/metrics")
     assert m.status_code == 200
     assert "asr_tasks_submitted_total" in m.text and "asr_pending_depth" in m.text
-    assert _val("asr_pending_depth") == 1.0  # 新 FakeServer，stream 长度 1
+    assert _val("asr_pending_depth") == 1.0  # 新 FakeServer，未处理数 1
 
 
 def test_process_one_completed_counter(r, monkeypatch, tmp_path):
