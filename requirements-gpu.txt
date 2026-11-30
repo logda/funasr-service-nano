@@ -1,0 +1,14 @@
+# GPU 引擎依赖（目标机专用；Mac 开发机不装——vllm 无 macOS 轮子）。
+# 安装：uv pip install -r requirements-gpu.txt（或离线 wheels：pip install --no-index --find-links wheels -r requirements-gpu.txt）
+# 安装后 pip freeze > environment.txt 存档（记录 GPU/驱动/Python/FunASR commit/模型 revision/Redis 版本）。
+# 禁止在已验证环境单独升级 torch/torchaudio；升级即新建环境重新验收（架构 §6）。
+vllm==0.19.1
+torch==2.10.0
+torchaudio==2.10.0
+torchvision==0.25.0
+funasr @ git+https://github.com/modelscope/FunASR.git@e42443f55971d0c804dcf2973fdd2e6e09bd5611
+safetensors
+tiktoken
+websockets
+regex
+soundfile

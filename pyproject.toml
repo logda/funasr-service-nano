@@ -1,0 +1,29 @@
+[project]
+name = "asr-service-nano"
+version = "1.0.0"
+description = "FastAPI + Fun-ASR-Nano 语音转写服务（Redis-only 任务层，提交-转写-查询全链路）"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.110.0",
+    "uvicorn[standard]>=0.27.0",
+    "pydantic>=2.5.0",
+    "pydantic-settings>=2.1.0",
+    "redis>=5.0",
+    "requests>=2.31.0",
+    "python-multipart>=0.0.9",
+    "numpy>=1.24.0",
+    "prometheus-client>=0.20",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "httpx>=0.27.0",
+    "ruff>=0.4.0",
+    "fakeredis[lua]>=2.23",
+]
+
+# 统一走阿里云 PyPI 镜像（uv 与 pip 共用此配置）
+[[index]]
+url = "https://mirrors.aliyun.com/pypi/simple/"
+default = true

@@ -1,0 +1,13 @@
+# Ruff 配置：聚焦错误与缺陷类规则（E/F）+ import 排序（I）。
+# 存量代码风格项（UP/DTZ 等）噪声较大，后续专项重构时再逐步收紧。
+line-length = 100
+target-version = "py312"
+
+[lint]
+select = ["E4", "E7", "E9", "F", "I"]
+
+[lint.isort]
+known-first-party = ["app"]
+
+[format]
+quote-style = "double"
