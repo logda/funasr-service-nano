@@ -274,11 +274,27 @@ def test_renew_only_by_owner(r):
 
 
 def test_backlog_frees_after_completion(r, monkeypatch):
-    """C1 回归：积压按未ACK数计，终态后名额释放，不会累计永久 429。"""
+    """C1 回归：积压按未处理数计，终态后名额释放，不会累计永久 429。"""
     monkeypatch.setattr(settings, "MAX_PENDING_TASKS", 1)
     task_store.ensure_group(r)
     tid = task_store.submit(r, _fields())
     task_store.claim(r, "inst-a")
     task_store.complete(r, tid, {"text": "x"})
-    tid2 = task_store.submit(r, _fields())  # XLEN 仍为 1，但积压已释放
+    tid2 = task_store.submit(r, _fields())  # 完成消息已 XACK+XDEL，名额释放
     assert task_store.get(r, tid2)["status"] == "pending"
+
+
+# ===== Final review I1: Redis 客户端超时（防黑洞连接挂死） =====
+
+
+def test_sync_client_socket_timeout_exceeds_claim_block():
+    kw = task_store.sync_client().connection_pool.connection_kwargs
+    assert kw.get("socket_connect_timeout", 0) > 0
+    # sync 承载 XREADGROUP BLOCK 5s，socket_timeout 必须大于 BLOCK 以免误杀
+    assert kw.get("socket_timeout", 0) > task_store.CLAIM_BLOCK_MS / 1000
+
+
+def test_async_client_has_socket_timeouts():
+    kw = task_store.async_client().connection_pool.connection_kwargs
+    assert kw.get("socket_connect_timeout", 0) > 0
+    assert kw.get("socket_timeout", 0) > 0

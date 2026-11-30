@@ -125,6 +125,22 @@ def test_redis_down_503(client, auth_headers, monkeypatch):
     assert resp.status_code == 503
 
 
+def test_redis_timeout_503(client, auth_headers, monkeypatch):
+    """I1 回归：读超时（黑洞连接）与连接拒绝同映射 503，而非 500。"""
+
+    def _timeout(*a, **k):
+        raise redis.exceptions.TimeoutError("redis read timeout")
+
+    monkeypatch.setattr(client.app.state.redis, "eval", _timeout)
+    monkeypatch.setattr(client.app.state.redis, "hgetall", _timeout)
+    resp = client.post(SUBMIT, data={"file_url": "https://x/a.wav"}, headers=auth_headers)
+    assert resp.status_code == 503 and resp.json()["detail"] == "Task store unavailable"
+    resp = client.get(
+        QUERY, params={"task_id": "00000000-0000-0000-0000-000000000000"}, headers=auth_headers
+    )
+    assert resp.status_code == 503
+
+
 def test_health_has_timestamp_available(client):
     body = client.get("/health").json()
     assert "timestamp_available" in body and "available" in body

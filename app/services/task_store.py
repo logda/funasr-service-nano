@@ -29,11 +29,17 @@ def task_key(task_id: str) -> str:
 
 
 def sync_client() -> redis.Redis:
-    return redis.Redis.from_url(settings.REDIS_URL, decode_responses=True)
+    # socket_timeout 须 > CLAIM_BLOCK_MS（XREADGROUP BLOCK 5s），否则阻塞领取被误杀
+    return redis.Redis.from_url(
+        settings.REDIS_URL, decode_responses=True, socket_connect_timeout=3, socket_timeout=10
+    )
 
 
 def async_client() -> aioredis.Redis:
-    return aioredis.Redis.from_url(settings.REDIS_URL, decode_responses=True)
+    # API 侧均为短命令；超时防黑洞连接挂死请求（映射 503）
+    return aioredis.Redis.from_url(
+        settings.REDIS_URL, decode_responses=True, socket_connect_timeout=3, socket_timeout=3
+    )
 
 
 # Lua 原子 submit：积压检查 + HSET + XADD 同脚本，杜绝双写断裂（架构 §8.2 风险 13）。

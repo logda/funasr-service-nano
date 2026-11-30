@@ -98,7 +98,7 @@ async def submit_transcription(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail="Too many pending tasks; retry later",
         )
-    except redis.exceptions.ConnectionError:
+    except (redis.exceptions.ConnectionError, redis.exceptions.TimeoutError):
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Task store unavailable",
@@ -136,7 +136,7 @@ async def query_transcription(
 
     try:
         h = await task_store.get_async(request.app.state.redis, task_id)
-    except redis.exceptions.ConnectionError:
+    except (redis.exceptions.ConnectionError, redis.exceptions.TimeoutError):
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Task store unavailable",
