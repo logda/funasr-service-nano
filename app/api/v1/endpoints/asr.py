@@ -12,6 +12,7 @@ from typing import List
 import redis.exceptions
 from fastapi import APIRouter, Depends, Form, HTTPException, Request, status
 
+from app.core.metrics import PENDING_DEPTH, TASKS_SUBMITTED
 from app.core.security import verify_bearer
 from app.schemas.asr import HealthResponse, SubmitResponse, TaskResult
 from app.services import task_store
@@ -109,6 +110,8 @@ async def submit_transcription(
             detail="Failed to submit task",
         )
     logger.info(f"[submit] task created: {task_id}")
+    TASKS_SUBMITTED.inc()
+    PENDING_DEPTH.set(await task_store.pending_depth_async(request.app.state.redis))
     return SubmitResponse(task_id=task_id)
 
 

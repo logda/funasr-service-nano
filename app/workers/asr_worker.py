@@ -12,6 +12,7 @@ import time
 from typing import Optional
 
 from app.core.config import settings
+from app.core.metrics import TASKS_COMPLETED, TASKS_FAILED, TASKS_RETRIED
 from app.services import task_store
 from app.services.file_utils import (
     DownloadConnectionError,
@@ -107,10 +108,17 @@ def process_one(client, instance_id: str, task_id: str) -> None:
         data = transcribe_local(file_path, hotword=h.get("hotword") or None, language=h.get("language") or None)
         result = _build_result(task_id, data, h.get("language", ""))
         task_store.complete(client, task_id, result)
+        TASKS_COMPLETED.inc()
         logger.info(f"[worker] task completed: {task_id}")
     except Exception as exc:
         logger.error(f"[worker] task {task_id} failed: {exc}", exc_info=True)
         task_store.fail_or_retry(client, task_id, str(exc), retryable=_retryable(exc))
+        # 以落库后的真实状态计数（reap 并发下 retry_count 可能已变）
+        after = task_store.get(client, task_id)
+        if after and after["status"] == "failed":
+            TASKS_FAILED.inc()
+        else:
+            TASKS_RETRIED.inc()
     finally:
         heartbeat.stop()
         remove_file(file_path)

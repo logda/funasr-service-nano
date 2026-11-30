@@ -265,3 +265,7 @@ def reap(client, instance_id: str, idle_sec: int) -> int:
 def pending_depth(client) -> int:
     """Stream 长度（含已 ACK 未裁剪消息），metrics/观测用。"""
     return client.xlen(settings.STREAM_KEY)
+
+
+async def pending_depth_async(aclient) -> int:
+    return await aclient.xlen(settings.STREAM_KEY)
