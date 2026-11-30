@@ -86,3 +86,129 @@ def test_ctc_degraded_empty_word_timestamps():
 def test_typed_errors_exist():
     assert issubclass(AudioDecodeError, Exception)
     assert issubclass(EngineError, Exception)
+
+
+# ===== Task 7: 引擎管线（mock 接缝，Mac 可跑）=====
+
+import numpy as np  # noqa: E402
+import pytest  # noqa: E402
+
+from app.services import nano_runtime  # noqa: E402
+
+
+class _FakeEngine:
+    def __init__(self, results):
+        self.results = results
+        self.calls = []
+
+    def generate(self, wavs, **kwargs):
+        self.calls.append({"n_wavs": len(wavs), **kwargs})
+        return self.results
+
+
+def _wav(sec: float) -> np.ndarray:
+    return np.zeros(int(sec * 16000), dtype=np.float32)
+
+
+def test_transcribe_pipeline_offsets_and_params(monkeypatch):
+    wav = _wav(90)
+    fake = _FakeEngine(
+        [
+            {"text": "你好", "timestamp": [[0, 1000]]},
+            {"text": "世界", "timestamp": [[0, 500]]},
+        ]
+    )
+    monkeypatch.setattr(nano_runtime, "_load_waveform", lambda p: wav)
+    monkeypatch.setattr(
+        nano_runtime,
+        "_vad_segments",
+        lambda w: [(0, 30000, w[: 30 * 16000]), (60000, 90000, w[60 * 16000 :])],
+    )
+    monkeypatch.setattr(nano_runtime, "_get_engine", lambda: fake)
+    out = nano_runtime.transcribe_local("/tmp/meeting.wav", hotword="希壤", language="zh")
+    kw = fake.calls[0]
+    assert kw["temperature"] == 0.0 and kw["repetition_penalty"] == 1.0
+    assert kw["language"] == "中文" and kw["hotwords"] == ["希壤"]
+    assert kw["max_new_tokens"] == 240  # 30s * 8
+    assert kw["n_wavs"] == 2  # 批量一次调用
+    assert out["key"] == "meeting" and out["text"] == "你好世界"
+    assert out["sentence_info"][1]["timestamp"] == [[60000, 60500]]  # 偏移回加
+    assert out["timestamp"] == [[0, 1000], [60000, 60500]]
+
+
+def test_short_audio_single_segment_passthrough(monkeypatch):
+    wav = _wav(5)
+    fake = _FakeEngine([{"text": "短音频", "timestamp": [[0, 100]]}])
+
+    def _no_vad(w):
+        raise AssertionError("短音频不应触发 VAD 切段")
+
+    monkeypatch.setattr(nano_runtime, "_load_waveform", lambda p: wav)
+    monkeypatch.setattr(nano_runtime, "_vad_segments", _no_vad)
+    monkeypatch.setattr(nano_runtime, "_get_engine", lambda: fake)
+    out = nano_runtime.transcribe_local("/tmp/short.wav")
+    assert len(fake.calls) == 1
+    assert out["sentence_info"][0]["start"] == 0
+    assert out["sentence_info"][0]["end"] == 5000
+    assert "hotwords" not in fake.calls[0]  # 空热词不传 kwarg
+    assert fake.calls[0]["language"] == "auto"
+
+
+def test_ctc_degraded_keeps_segment_times(monkeypatch):
+    wav = _wav(90)
+    fake = _FakeEngine([{"text": "段一"}, {"text": "段二"}])  # 无字级 timestamp
+    monkeypatch.setattr(nano_runtime, "_load_waveform", lambda p: wav)
+    monkeypatch.setattr(
+        nano_runtime,
+        "_vad_segments",
+        lambda w: [(0, 30000, w[: 30 * 16000]), (60000, 90000, w[60 * 16000 :])],
+    )
+    monkeypatch.setattr(nano_runtime, "_get_engine", lambda: fake)
+    out = nano_runtime.transcribe_local("/tmp/x.wav")
+    assert out["timestamp"] == []  # 不伪造字级
+    assert out["sentence_info"][1]["start"] == 60000
+    assert out["sentence_info"][1]["end"] == 90000
+
+
+def test_decode_error_typed(monkeypatch):
+    def _bad(p):
+        raise AudioDecodeError("cannot decode")
+
+    monkeypatch.setattr(nano_runtime, "_load_waveform", _bad)
+    with pytest.raises(AudioDecodeError):
+        nano_runtime.transcribe_local("/tmp/bad.wav")
+
+
+def test_engine_failure_sets_unavailable(monkeypatch):
+    monkeypatch.setattr(nano_runtime, "_engine", None)
+
+    def _boom():
+        raise RuntimeError("CUDA OOM")
+
+    monkeypatch.setattr(nano_runtime, "_build_engine", _boom)
+    with pytest.raises(EngineError):
+        nano_runtime._get_engine()
+    status = nano_runtime.get_status()
+    assert status["available"] is False  # 不抛，如实反映
+
+
+def test_get_status_shape(monkeypatch):
+    monkeypatch.setattr(nano_runtime, "_get_engine", lambda: object())
+    monkeypatch.setattr(nano_runtime, "_timestamp_available", True)
+    status = nano_runtime.get_status()
+    assert set(status) == {"available", "model", "device", "hotword_supported", "timestamp_available"}
+    assert status["available"] is True and status["hotword_supported"] is True
+    assert status["model"] == settings.NANO_MODEL
+
+
+def test_concurrent_requests_independent(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    wav = _wav(5)
+    fake = _FakeEngine([{"text": "一致", "timestamp": [[0, 100]]}])
+    monkeypatch.setattr(nano_runtime, "_load_waveform", lambda p: wav)
+    monkeypatch.setattr(nano_runtime, "_get_engine", lambda: fake)
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        outs = list(ex.map(lambda _: nano_runtime.transcribe_local("/tmp/c.wav"), range(2)))
+    assert len(fake.calls) == 2  # 每次请求独立 generate
+    assert outs[0] == outs[1] and outs[0]["text"] == "一致"
