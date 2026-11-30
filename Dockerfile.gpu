@@ -24,16 +24,20 @@ COPY pyproject.toml uv.lock ./
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --no-dev --python /usr/local/bin/python3
 
-# GPU 引擎依赖：优先离线轮子（wheels/download.sh 联网机预下载）；无轮子回退在线 pip。
+# GPU 引擎依赖：必须装进服务 venv（CMD 走 /app/.venv/bin/uvicorn，裸 pip 会装进系统 Python）。
+# 优先离线轮子（wheels/download.sh 联网机预下载）；无轮子回退在线。
 # git+ 行（funasr 源码 commit）离线模式不可解析，剔除后从 find-links 装预打包 wheel。
 COPY requirements-gpu.txt ./
 COPY wheels/ ./wheels/
 RUN if ls wheels/*.whl >/dev/null 2>&1; then \
       grep -v 'git+' requirements-gpu.txt > /tmp/req-offline.txt \
-      && pip install --no-index --find-links wheels -r /tmp/req-offline.txt funasr; \
+      && uv pip install --python /app/.venv/bin/python --no-index --find-links wheels -r /tmp/req-offline.txt funasr; \
     else \
-      pip install -i https://mirrors.aliyun.com/pypi/simple -r requirements-gpu.txt; \
+      uv pip install --python /app/.venv/bin/python --index-url https://mirrors.aliyun.com/pypi/simple -r requirements-gpu.txt; \
     fi
+
+# 构建期冒烟闸门：GPU 依赖确在 venv（vllm 仅查存在性，无 GPU 构建机不做重量级 import）
+RUN /app/.venv/bin/python -c "import funasr, torch, torchaudio; import importlib.util; assert importlib.util.find_spec('vllm'), 'vllm missing in venv'"
 
 COPY app/ ./app/
 COPY scripts/ ./scripts/
@@ -45,5 +49,5 @@ RUN python scripts/preheat.py --extract-only
 
 EXPOSE 8002
 HEALTHCHECK --interval=30s --timeout=10s --start-period=300s --retries=3 \
-    CMD curl -fsS http://localhost:8002/live || exit 1
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8002"]
+    CMD curl -fsS http://localhost:${PORT:-8002}/live || exit 1
+CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8002}"]
