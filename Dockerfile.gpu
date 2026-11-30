@@ -1,0 +1,49 @@
+FROM docker.m.daocloud.io/library/python:3.12-slim-bookworm
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    UV_LINK_MODE=copy \
+    UV_HTTP_TIMEOUT=300 \
+    UV_CONCURRENT_DOWNLOADS=8 \
+    PATH="/app/.venv/bin:$PATH"
+
+WORKDIR /app
+
+RUN printf 'deb http://mirrors.aliyun.com/debian bookworm main\n' > /etc/apt/sources.list \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends \
+        ffmpeg curl \
+    && rm -rf /var/lib/apt/lists/*
+
+# uv 走阿里 PyPI 镜像安装；服务层依赖严格按 uv.lock（--frozen，不装 dev 组）
+RUN pip install --no-cache-dir -i https://mirrors.aliyun.com/pypi/simple uv==0.8.2
+
+COPY pyproject.toml uv.lock ./
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv sync --frozen --no-dev --python /usr/local/bin/python3
+
+# GPU 引擎依赖：优先离线轮子（wheels/download.sh 联网机预下载）；无轮子回退在线 pip。
+# git+ 行（funasr 源码 commit）离线模式不可解析，剔除后从 find-links 装预打包 wheel。
+COPY requirements-gpu.txt ./
+COPY wheels/ ./wheels/
+RUN if ls wheels/*.whl >/dev/null 2>&1; then \
+      grep -v 'git+' requirements-gpu.txt > /tmp/req-offline.txt \
+      && pip install --no-index --find-links wheels -r /tmp/req-offline.txt funasr; \
+    else \
+      pip install -i https://mirrors.aliyun.com/pypi/simple -r requirements-gpu.txt; \
+    fi
+
+COPY app/ ./app/
+COPY scripts/ ./scripts/
+RUN mkdir -p /app/models /app/uploads/asr
+
+# 构建期预热：仅权重抽取（无 GPU 可执行）；模型目录不存在则跳过并警告——
+# 生产模型卷必须已预热，禁止生产首启抽取 Qwen3-0.6B-vllm（架构 §7.1）
+RUN python scripts/preheat.py --extract-only
+
+EXPOSE 8002
+HEALTHCHECK --interval=30s --timeout=10s --start-period=300s --retries=3 \
+    CMD curl -fsS http://localhost:8002/live || exit 1
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8002"]

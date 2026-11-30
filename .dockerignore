@@ -1,0 +1,16 @@
+.venv
+.git
+.superpowers
+.pytest_cache
+.ruff_cache
+__pycache__
+*.pyc
+models
+uploads
+dist
+docs
+tests
+.env
+*.db
+wheels/*.tar.gz
+wheels/*-req.txt

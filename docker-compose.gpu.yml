@@ -1,0 +1,52 @@
+# 架构 §7.1 容器拓扑：Redis 5.0 唯一事实源 + 每 GPU 一实例。
+# 内网已有 Redis 5.0.0 standalone 时可不部署 redis 容器，
+# 各实例 REDIS_URL 直接指向既有实例（独立 db 编号隔离）。
+services:
+  redis:
+    image: redis:5.0-alpine
+    command: redis-server --appendonly yes --appendfsync everysec
+    volumes:
+      - redis-data:/data
+    restart: always
+
+  nano-0:
+    build:
+      context: .
+      dockerfile: Dockerfile.gpu
+    image: asr-service-nano:${NANO_IMAGE_TAG:-dev}
+    container_name: nano-0
+    environment:
+      CUDA_VISIBLE_DEVICES: "0"
+      PORT: "8002"
+      INSTANCE_ID: nano-0
+      REDIS_URL: redis://redis:6379/0
+      ASR_API_KEY: ${ASR_API_KEY:-sk-your-nano-key}
+    ports:
+      - "8002:8002"
+    volumes:
+      - ./models:/app/models:ro        # 模型卷多实例共享只读（须已预热）
+      - ./uploads/inst0:/app/uploads/asr
+    depends_on:
+      - redis
+    restart: always
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["0"]
+              capabilities: [gpu]
+
+  # nano-1: 有第二张卡才启用，同构 nano-0，改：
+  #   container_name: nano-1
+  #   CUDA_VISIBLE_DEVICES: "1"
+  #   PORT: "8003"
+  #   INSTANCE_ID: nano-1
+  #   ports: ["8003:8003"]
+  #   volumes: ./uploads/inst1:/app/uploads/asr
+  #   device_ids: ["1"]
+  #
+  # nginx（可选）：统一入口 8000 → 轮询 nano-0/1，TLS/限流在此层
+
+volumes:
+  redis-data:

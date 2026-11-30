@@ -10,3 +10,6 @@ dist/
 .env
 environment.txt
 *.db
+wheels/*.whl
+wheels/*.tar.gz
+wheels/*-req.txt
