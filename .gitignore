@@ -1,0 +1,12 @@
+.superpowers/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+models/
+uploads/
+dist/
+.env
+environment.txt
+*.db
