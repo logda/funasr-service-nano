@@ -147,3 +147,36 @@ def test_dns_failure_typed():
 def test_remove_file_tolerates_missing(tmp_path):
     remove_file(None)
     remove_file(str(tmp_path / "nope.wav"))  # 不抛
+
+
+# ===== Final review I5: DNS rebinding —— 校验时解析结果钉住到连接阶段 =====
+
+
+def test_dns_rebinding_pinned_to_vetted_ip(monkeypatch):
+    import socket
+    from urllib.parse import urlparse
+
+    calls = {"n": 0}
+    seen = []
+
+    def fake_resolver(host, port, *a, **k):
+        if host == "rebind.example":
+            calls["n"] += 1
+            # 首次解析公网（过 SSRF 校验），再次解析 rebinding 到环回
+            ip = "93.184.216.34" if calls["n"] == 1 else "127.0.0.1"
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port))]
+        return file_utils._orig_getaddrinfo(host, port, *a, **k)
+
+    monkeypatch.setattr(file_utils, "_orig_getaddrinfo", fake_resolver, raising=False)
+
+    def stub_get(url, **kw):
+        host = urlparse(url).hostname
+        infos = socket.getaddrinfo(host, 80, proto=socket.IPPROTO_TCP)
+        seen.append(infos[0][4][0])
+        raise requests.ConnectionError("stub: no real network")
+
+    monkeypatch.setattr(file_utils.requests, "get", stub_get)
+    with pytest.raises(DownloadConnectionError):
+        download_file("http://rebind.example/a.wav", "t-rebind")
+    assert seen == ["93.184.216.34"]  # 连接阶段复用校验时的公网解析，未被 rebinding
+    assert calls["n"] == 1  # 仅校验时解析一次

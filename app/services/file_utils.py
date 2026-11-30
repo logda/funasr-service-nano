@@ -9,6 +9,7 @@ import ipaddress
 import logging
 import os
 import socket
+import threading
 from typing import Optional
 from urllib.parse import urljoin, urlparse
 
@@ -19,6 +20,21 @@ from app.core.config import settings
 logger = logging.getLogger(__name__)
 
 _MAX_REDIRECTS = 3
+
+# DNS rebinding 防护（I5）：SSRF 校验时的解析结果钉住到连接阶段。
+# 线程局部 pins 仅在下载窗口生效；其它线程/主机透传原解析器，无全局副作用。
+_orig_getaddrinfo = socket.getaddrinfo
+_dns_pins = threading.local()
+
+
+def _pinned_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+    pins = getattr(_dns_pins, "pins", None)
+    if pins and host in pins:
+        return pins[host]
+    return _orig_getaddrinfo(host, port, family, type, proto, flags)
+
+
+socket.getaddrinfo = _pinned_getaddrinfo
 
 
 class DownloadError(Exception):
@@ -49,14 +65,15 @@ class SSRFBlocked(DownloadError):
     """目标解析到环回/私网/链路本地等地址且不在白名单（不可重试）。"""
 
 
-def _check_ssrf(url: str) -> None:
+def _check_ssrf(url: str) -> Optional[list]:
+    """校验目标地址；返回 vetted 解析结果（白名单主机返回 None，不做解析）。"""
     parsed = urlparse(url)
     host = parsed.hostname
     if not host:
         raise SSRFBlocked(f"no host in url: {url}")
     allow = {h.strip() for h in settings.DOWNLOAD_ALLOW_HOSTS.split(",") if h.strip()}
     if host in allow:
-        return
+        return None
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
     try:
         infos = socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)
@@ -73,6 +90,7 @@ def _check_ssrf(url: str) -> None:
             or ip.is_unspecified
         ):
             raise SSRFBlocked(f"{host} resolves to blocked address {ip}")
+    return infos
 
 
 def download_file(file_url: str, task_uuid: str) -> str:
@@ -88,7 +106,10 @@ def download_file(file_url: str, task_uuid: str) -> str:
     logger.info(f"[download] task={task_uuid} url={file_url} -> {file_path}")
     url = file_url
     for _hop in range(_MAX_REDIRECTS + 1):
-        _check_ssrf(url)  # 每跳重查（含首跳）
+        infos = _check_ssrf(url)  # 每跳重查（含首跳）
+        # 钉住 vetted 解析结果到本跳连接阶段，杜绝校验后 DNS rebinding（TOCTOU）
+        hop_host = urlparse(url).hostname
+        _dns_pins.pins = {hop_host: infos} if infos else None
         try:
             resp = requests.get(url, stream=True, allow_redirects=False, timeout=timeout)
         except requests.Timeout as e:
@@ -97,6 +118,8 @@ def download_file(file_url: str, task_uuid: str) -> str:
             raise DownloadConnectionError(str(e))
         except requests.RequestException as e:
             raise DownloadConnectionError(str(e))
+        finally:
+            _dns_pins.pins = None
 
         if resp.status_code in (301, 302, 303, 307, 308):
             location = resp.headers.get("Location", "")
