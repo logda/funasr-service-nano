@@ -1,0 +1,180 @@
+"""API 契约测试（api-design §9 清单）：httpx TestClient + fakeredis，mock runtime 无 GPU。"""
+
+import redis.exceptions
+
+from app.core.config import settings
+from app.services import task_store
+
+SUBMIT = "/v1/audio/transcriptions-asyn/submit"
+QUERY = "/v1/audio/transcriptions-asyn/query"
+
+
+def test_submit_default_model(client, auth_headers, fake_r):
+    resp = client.post(SUBMIT, data={"file_url": "https://x/a.wav"}, headers=auth_headers)
+    assert resp.status_code == 200
+    tid = resp.json()["task_id"]
+    assert task_store.get(fake_r, tid)["model"] == "fun-asr-nano"
+
+
+def test_submit_wrong_model_400_no_record(client, auth_headers, fake_r):
+    resp = client.post(
+        SUBMIT,
+        data={"file_url": "https://x/a.wav", "model": "funasr-standard"},
+        headers=auth_headers,
+    )
+    assert resp.status_code == 400
+    assert "asr-service-align" in resp.json()["detail"]
+    assert fake_r.keys("task:*") == []  # 校验先于落库
+
+
+def test_submit_missing_file_url_422(client, auth_headers):
+    assert client.post(SUBMIT, data={}, headers=auth_headers).status_code == 422
+
+
+def test_missing_auth_422(client):
+    assert client.post(SUBMIT, data={"file_url": "https://x/a.wav"}).status_code == 422
+
+
+def test_bad_bearer_401(client):
+    resp = client.post(
+        SUBMIT, data={"file_url": "https://x/a.wav"}, headers={"Authorization": "Basic abc"}
+    )
+    assert resp.status_code == 401
+
+
+def test_wrong_key_401(client):
+    resp = client.post(
+        SUBMIT, data={"file_url": "https://x/a.wav"}, headers={"Authorization": "Bearer wrong"}
+    )
+    assert resp.status_code == 401
+
+
+def test_submit_backlog_429(client, auth_headers, monkeypatch):
+    monkeypatch.setattr(settings, "MAX_PENDING_TASKS", 0)
+    resp = client.post(SUBMIT, data={"file_url": "https://x/a.wav"}, headers=auth_headers)
+    assert resp.status_code == 429
+    assert resp.json()["detail"] == "Too many pending tasks; retry later"
+
+
+def test_query_invalid_uuid_400(client, auth_headers):
+    resp = client.get(QUERY, params={"task_id": "not-a-uuid"}, headers=auth_headers)
+    assert resp.status_code == 400 and resp.json()["detail"] == "Invalid task_id format"
+
+
+def test_query_missing_404(client, auth_headers):
+    resp = client.get(
+        QUERY, params={"task_id": "00000000-0000-0000-0000-000000000000"}, headers=auth_headers
+    )
+    assert resp.status_code == 404 and resp.json()["detail"] == "Task not found"
+
+
+def _non_none_keys(resp):
+    return {k for k, v in resp.json().items() if v is not None}
+
+
+def test_query_four_states_field_sets(client, auth_headers, seed_task):
+    for status in ("pending", "processing"):
+        tid = seed_task(status=status)
+        resp = client.get(QUERY, params={"task_id": tid}, headers=auth_headers)
+        assert resp.status_code == 200
+        assert _non_none_keys(resp) == {"task_id", "task_status"}
+        assert resp.json()["task_status"] == status
+
+    tid = seed_task(status="completed")
+    resp = client.get(QUERY, params={"task_id": tid}, headers=auth_headers)
+    assert _non_none_keys(resp) == {"task_id", "task_status", "text", "language", "duration", "segments"}
+
+    tid = seed_task(status="failed")
+    resp = client.get(QUERY, params={"task_id": tid}, headers=auth_headers)
+    assert _non_none_keys(resp) == {"task_id", "task_status", "error"}
+
+
+def test_completed_speaker_null_and_language_echo(client, auth_headers, seed_task):
+    tid = seed_task(status="completed", language="zh")
+    resp = client.get(QUERY, params={"task_id": tid}, headers=auth_headers)
+    body = resp.json()
+    assert body["language"] == "zh"  # 回显原值而非内部映射"中文"
+    assert all(seg["speaker"] is None for seg in body["segments"])
+
+
+def test_completed_corrupt_result_fallback(client, auth_headers, seed_task, fake_r):
+    tid = seed_task(status="completed")
+    fake_r.hset(task_store.task_key(tid), "result", "{broken")
+    resp = client.get(QUERY, params={"task_id": tid}, headers=auth_headers)
+    assert resp.status_code == 200
+    assert _non_none_keys(resp) == {"task_id", "task_status"}
+
+
+def test_expired_task_404(client, auth_headers, seed_task, fake_r):
+    tid = seed_task(status="completed")
+    fake_r.delete(task_store.task_key(tid))  # 模拟 TTL 过期
+    assert client.get(QUERY, params={"task_id": tid}, headers=auth_headers).status_code == 404
+
+
+def test_redis_down_503(client, auth_headers, monkeypatch):
+    def _down(*a, **k):
+        raise redis.exceptions.ConnectionError("redis down")
+
+    monkeypatch.setattr(client.app.state.redis, "eval", _down)
+    monkeypatch.setattr(client.app.state.redis, "hgetall", _down)
+    resp = client.post(SUBMIT, data={"file_url": "https://x/a.wav"}, headers=auth_headers)
+    assert resp.status_code == 503 and resp.json()["detail"] == "Task store unavailable"
+    resp = client.get(
+        QUERY, params={"task_id": "00000000-0000-0000-0000-000000000000"}, headers=auth_headers
+    )
+    assert resp.status_code == 503
+
+
+def test_health_has_timestamp_available(client):
+    body = client.get("/health").json()
+    assert "timestamp_available" in body and "available" in body
+
+
+def test_submit_ok_when_engine_unavailable(client, auth_headers, monkeypatch):
+    from app.api.v1.endpoints import asr as asr_ep
+
+    monkeypatch.setattr(
+        asr_ep,
+        "get_status",
+        lambda: {"available": False, "model": settings.NANO_MODEL, "device": "cuda:0",
+                 "hotword_supported": True, "timestamp_available": True},
+    )
+    resp = client.post(SUBMIT, data={"file_url": "https://x/a.wav"}, headers=auth_headers)
+    assert resp.status_code == 200  # 登记与引擎可用性解耦
+
+
+def test_live_no_deps(client, monkeypatch):
+    from app.api.v1.endpoints import asr as asr_ep
+
+    def _boom(*a, **k):
+        raise RuntimeError("down")
+
+    monkeypatch.setattr(asr_ep, "get_status", _boom)
+    monkeypatch.setattr(client.app.state.redis, "ping", _boom)
+    resp = client.get("/live")
+    assert resp.status_code == 200 and resp.json() == {"status": "alive"}
+
+
+def test_ready_reflects_engine_and_redis(client, monkeypatch):
+    from app.api.v1.endpoints import asr as asr_ep
+
+    assert client.get("/ready").status_code == 200  # 均正常
+
+    def _unavailable():
+        return {"available": False, "model": settings.NANO_MODEL, "device": "cuda:0",
+                "hotword_supported": True, "timestamp_available": True}
+
+    monkeypatch.setattr(asr_ep, "get_status", _unavailable)
+    assert client.get("/ready").status_code == 503
+    monkeypatch.undo()
+
+    def _down(*a, **k):
+        raise redis.exceptions.ConnectionError("down")
+
+    monkeypatch.setattr(client.app.state.redis, "ping", _down)
+    assert client.get("/ready").status_code == 503
+
+
+def test_root_service_info(client):
+    body = client.get("/").json()
+    assert body["service"] == "ASR-Service-Nano" and body["docs"] == "/docs"
