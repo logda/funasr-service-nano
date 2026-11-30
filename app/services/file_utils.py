@@ -1,0 +1,153 @@
+"""音频下载（架构 §4.7 加固版）：大小上限 / SSRF 防护 / 重定向限制 / 类型化异常。
+
+异常分类供任务层重试判定（架构 §4.5 规则 4）：
+- 可重试：DownloadTimeout / DownloadConnectionError / DownloadHTTPError(5xx)
+- 不可重试：DownloadHTTPError(4xx) / DownloadTooLarge / SSRFBlocked
+"""
+
+import ipaddress
+import logging
+import os
+import socket
+from typing import Optional
+from urllib.parse import urljoin, urlparse
+
+import requests
+
+from app.core.config import settings
+
+logger = logging.getLogger(__name__)
+
+_MAX_REDIRECTS = 3
+
+
+class DownloadError(Exception):
+    """下载失败基类。"""
+
+
+class DownloadTimeout(DownloadError):
+    """连接/读超时（可重试）。"""
+
+
+class DownloadConnectionError(DownloadError):
+    """连接错误 / DNS 解析失败（可重试）。"""
+
+
+class DownloadHTTPError(DownloadError):
+    """非 2xx 响应；status_code >= 500 可重试，4xx 不可重试。"""
+
+    def __init__(self, status_code: int, url: str):
+        self.status_code = status_code
+        super().__init__(f"HTTP {status_code} for {url}")
+
+
+class DownloadTooLarge(DownloadError):
+    """声明或实际字节数超过 MAX_DOWNLOAD_MB（不可重试）。"""
+
+
+class SSRFBlocked(DownloadError):
+    """目标解析到环回/私网/链路本地等地址且不在白名单（不可重试）。"""
+
+
+def _check_ssrf(url: str) -> None:
+    parsed = urlparse(url)
+    host = parsed.hostname
+    if not host:
+        raise SSRFBlocked(f"no host in url: {url}")
+    allow = {h.strip() for h in settings.DOWNLOAD_ALLOW_HOSTS.split(",") if h.strip()}
+    if host in allow:
+        return
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    try:
+        infos = socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)
+    except socket.gaierror as e:
+        raise DownloadConnectionError(f"DNS resolution failed for {host}: {e}")
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0])
+        if (
+            ip.is_loopback
+            or ip.is_private
+            or ip.is_link_local
+            or ip.is_reserved
+            or ip.is_multicast
+            or ip.is_unspecified
+        ):
+            raise SSRFBlocked(f"{host} resolves to blocked address {ip}")
+
+
+def download_file(file_url: str, task_uuid: str) -> str:
+    """下载音频到实例上传目录，返回本地路径；失败抛类型化异常。"""
+    os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
+    parsed_url = urlparse(file_url)
+    filename = os.path.basename(parsed_url.path) or "audio.wav"
+    file_ext = os.path.splitext(filename)[1] or ".wav"
+    file_path = os.path.join(settings.UPLOAD_DIR, f"{task_uuid}{file_ext}")
+    max_bytes = settings.MAX_DOWNLOAD_MB * 1024 * 1024
+    timeout = (settings.DOWNLOAD_TIMEOUT_SEC, settings.DOWNLOAD_TIMEOUT_SEC)
+
+    logger.info(f"[download] task={task_uuid} url={file_url} -> {file_path}")
+    url = file_url
+    for _hop in range(_MAX_REDIRECTS + 1):
+        _check_ssrf(url)  # 每跳重查（含首跳）
+        try:
+            resp = requests.get(url, stream=True, allow_redirects=False, timeout=timeout)
+        except requests.Timeout as e:
+            raise DownloadTimeout(str(e))
+        except requests.ConnectionError as e:
+            raise DownloadConnectionError(str(e))
+        except requests.RequestException as e:
+            raise DownloadConnectionError(str(e))
+
+        if resp.status_code in (301, 302, 303, 307, 308):
+            location = resp.headers.get("Location", "")
+            resp.close()
+            if not location:
+                raise DownloadError(f"redirect without Location from {url}")
+            url = urljoin(url, location)
+            continue
+
+        if not 200 <= resp.status_code < 300:
+            code = resp.status_code
+            resp.close()
+            raise DownloadHTTPError(code, url)
+
+        declared = resp.headers.get("Content-Length")
+        if declared and declared.isdigit() and int(declared) > max_bytes:
+            resp.close()
+            raise DownloadTooLarge(f"declared {declared} bytes exceeds {max_bytes}")
+
+        received = 0
+        try:
+            with open(file_path, "wb") as f:
+                for chunk in resp.iter_content(chunk_size=8192):
+                    if not chunk:
+                        continue
+                    received += len(chunk)
+                    if received > max_bytes:
+                        raise DownloadTooLarge(f"stream exceeds {max_bytes} bytes")
+                    f.write(chunk)
+        except DownloadTooLarge:
+            resp.close()
+            remove_file(file_path)  # 不留半截文件
+            raise
+        except requests.RequestException as e:
+            resp.close()
+            remove_file(file_path)
+            raise DownloadConnectionError(str(e))
+        finally:
+            resp.close()
+        logger.info(f"[download] task={task_uuid} done. size={received}")
+        return file_path
+
+    raise DownloadError(f"more than {_MAX_REDIRECTS} redirects for {file_url}")
+
+
+def remove_file(file_path: Optional[str]) -> None:
+    if not file_path:
+        return
+    try:
+        if os.path.exists(file_path):
+            os.remove(file_path)
+            logger.info(f"[cleanup] removed {file_path}")
+    except Exception as e:
+        logger.warning(f"[cleanup] failed to remove {file_path}: {e}")
