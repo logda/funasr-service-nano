@@ -5,6 +5,8 @@ XCLAIM/XADD/XGROUP CREATE MKSTREAM/EVAL/XTRIM MAXLEN ~），RESP2 协议。
 守护规则：XADD 一律在状态写入之后、同一 Lua 脚本内；TTL 只设终态。
 """
 
+import json
+import logging
 import time
 import uuid
 
@@ -12,6 +14,10 @@ import redis
 import redis.asyncio as aioredis
 
 from app.core.config import settings
+
+logger = logging.getLogger(__name__)
+
+CLAIM_BLOCK_MS = 5000
 
 
 class BacklogFullError(Exception):
@@ -95,3 +101,63 @@ def get(client, task_id: str) -> dict | None:
 async def get_async(aclient, task_id: str) -> dict | None:
     h = await aclient.hgetall(task_key(task_id))
     return h or None
+
+
+def ensure_group(client) -> None:
+    """幂等建消费者组（MKSTREAM）；已存在（BUSYGROUP）忽略。"""
+    try:
+        client.xgroup_create(settings.STREAM_KEY, settings.CONSUMER_GROUP, id="$", mkstream=True)
+    except redis.exceptions.ResponseError as e:
+        if "BUSYGROUP" not in str(e):
+            raise
+
+
+def claim(client, instance_id: str) -> str | None:
+    """XREADGROUP BLOCK 领取一条消息并置 processing；空队列返回 None。
+
+    幽灵消息（Stream 有、Hash 无）：XACK 后返回 None，由调用方继续循环。
+    """
+    resp = client.xreadgroup(
+        settings.CONSUMER_GROUP,
+        instance_id,
+        {settings.STREAM_KEY: ">"},
+        count=1,
+        block=CLAIM_BLOCK_MS,
+    )
+    if not resp:
+        return None
+    _stream, messages = resp[0]
+    msg_id, payload = messages[0]
+    task_id = payload.get("task_id", "")
+    key = task_key(task_id)
+    if not client.exists(key):
+        logger.warning(f"[claim] ghost message {msg_id} (task {task_id} missing), acked")
+        client.xack(settings.STREAM_KEY, settings.CONSUMER_GROUP, msg_id)
+        return None
+    client.hset(
+        key,
+        mapping={
+            "status": "processing",
+            "worker_id": instance_id,
+            "msg_id": msg_id,
+            "updated_at": str(time.time()),
+        },
+    )
+    return task_id
+
+
+def complete(client, task_id: str, result: dict) -> None:
+    """终态写入：HSET completed+result → EXPIRE（仅终态设 TTL）→ XACK。"""
+    key = task_key(task_id)
+    msg_id = client.hget(key, "msg_id") or ""
+    client.hset(
+        key,
+        mapping={
+            "status": "completed",
+            "result": json.dumps(result, ensure_ascii=False),
+            "updated_at": str(time.time()),
+        },
+    )
+    client.expire(key, settings.TASK_TTL_SEC)
+    if msg_id:
+        client.xack(settings.STREAM_KEY, settings.CONSUMER_GROUP, msg_id)

@@ -1,6 +1,7 @@
-"""task_store 单测（fakeredis + Lua）：原子 submit / 积压保护 / get。"""
+"""task_store 单测（fakeredis + Lua）：原子 submit / 积压保护 / get / claim / complete / TTL。"""
 
 import asyncio
+import json
 
 import fakeredis
 import fakeredis.aioredis
@@ -83,3 +84,63 @@ def test_submit_async_backlog_full(fake_server, monkeypatch):
         await ar.aclose()
 
     asyncio.run(_run())
+
+
+# ===== Task 3: 建组 / claim / complete / TTL =====
+
+
+def _pending(r) -> str:
+    task_store.ensure_group(r)
+    return task_store.submit(r, _fields())
+
+
+def test_ensure_group_idempotent(r):
+    task_store.ensure_group(r)
+    task_store.ensure_group(r)  # 第二次不抛（BUSYGROUP 忽略）
+
+
+def test_claim_marks_processing(r):
+    tid = _pending(r)
+    got = task_store.claim(r, "inst-a")
+    assert got == tid
+    h = task_store.get(r, tid)
+    assert h["status"] == "processing" and h["worker_id"] == "inst-a" and h["msg_id"]
+
+
+def test_claim_empty_returns_none(r):
+    task_store.ensure_group(r)
+    assert task_store.claim(r, "inst-a") is None  # BLOCK 5s 后返回 None
+
+
+def test_claim_ghost_message_acked(r):
+    task_store.ensure_group(r)
+    r.xadd(settings.STREAM_KEY, {"task_id": "ghost"})
+    assert task_store.claim(r, "inst-a") is None
+    summary = r.xpending(settings.STREAM_KEY, settings.CONSUMER_GROUP)
+    assert summary["pending"] == 0  # 幽灵消息已 XACK，PEL 清空
+
+
+def test_complete_sets_ttl_and_acks(r):
+    tid = _pending(r)
+    task_store.claim(r, "inst-a")
+    task_store.complete(r, tid, {"text": "你好"})
+    h = task_store.get(r, tid)
+    assert h["status"] == "completed" and json.loads(h["result"])["text"] == "你好"
+    assert 0 < r.ttl(f"task:{tid}") <= settings.TASK_TTL_SEC
+    summary = r.xpending(settings.STREAM_KEY, settings.CONSUMER_GROUP)
+    assert summary["pending"] == 0
+
+
+def test_pending_has_no_ttl(r):
+    tid = _pending(r)
+    assert r.ttl(f"task:{tid}") == -1
+    task_store.claim(r, "inst-a")
+    assert r.ttl(f"task:{tid}") == -1  # processing 同样永不过期
+
+
+def test_expired_terminal_task_query_404_semantics(r):
+    tid = _pending(r)
+    task_store.claim(r, "inst-a")
+    task_store.complete(r, tid, {"text": "x"})
+    r.delete(f"task:{tid}")  # 模拟 TTL 到期
+    assert task_store.get(r, tid) is None  # API 层据此 404
