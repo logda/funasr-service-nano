@@ -148,7 +148,7 @@ endef
 .PHONY: package
 package: ## 离线交付包到 dist/（服务镜像 tar + redis 镜像 tar + wheels + compose + deploy.sh）
 	$(MAKE) build
-	docker pull redis:5.0-alpine
+	docker pull --platform $(PLATFORM) redis:5.0-alpine
 	rm -rf "$(DIST_ROOT)"
 	mkdir -p "$(DIST_ROOT)"
 	docker save $(IMAGE_NAME):$(IMAGE_TAG) | gzip > "$(DIST_ROOT)/image-$(IMAGE_TAG).tar.gz"
