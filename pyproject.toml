@@ -26,7 +26,8 @@ dev = [
     "fakeredis[lua]>=2.23",
 ]
 
-# 统一走阿里云 PyPI 镜像（uv 与 pip 共用此配置）
-[[index]]
+# 统一走阿里云 PyPI 镜像。uv.lock 会固化下载 URL，必须在项目里显式声明 index，
+# 否则 lock 会跟随开发机环境变量（如清华源），换机器/CI 时被 403。
+[[tool.uv.index]]
 url = "https://mirrors.aliyun.com/pypi/simple/"
 default = true
