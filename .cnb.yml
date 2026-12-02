@@ -10,19 +10,17 @@
 # 拉取：docker login docker.cnb.cool -u cnb -p <访问令牌>
 #       docker pull docker.cnb.cool/logyida/asr-service-nano:latest
 
-# 构建脚本锚点：IMAGE_TAGS 为空格分隔的 tag 列表，一次构建打多个 tag；
-# buildx 远端缓存 buildcache 避免每次重装 torch/vllm（image-manifest/oci-mediatypes 为制品库要求）
+# 构建脚本锚点：IMAGE_TAGS 为空格分隔的 tag 列表，一次构建打多个 tag。
+# 注意：CNB 的 dind 是嵌套容器，docker-container driver 无权挂载 sysfs，
+# 不能用 buildx create / --cache-to；直接用内置 BuildKit（支持 --mount=type=cache）。
 .build-script: &build-script |
   IMAGE=${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/asr-service-nano
   TAG_ARGS=""
   for t in ${IMAGE_TAGS}; do TAG_ARGS="$TAG_ARGS -t ${IMAGE}:${t}"; done
-  docker buildx create --use --driver docker-container >/dev/null
   docker buildx build \
     --platform linux/amd64 \
     -f Dockerfile.gpu \
     ${TAG_ARGS} \
-    --cache-from type=registry,ref=${IMAGE}:buildcache \
-    --cache-to type=registry,ref=${IMAGE}:buildcache,mode=max,image-manifest=true,oci-mediatypes=true \
     --push .
   echo "pushed ${IMAGE}:{${IMAGE_TAGS// /,}}"
 
