@@ -1,0 +1,55 @@
+# CNB 云原生构建：镜像构建与推送（等价于 .github/workflows/docker-image.yml 的 build job）
+# 代码由 GitHub 通过 .github/workflows/sync-cnb.yml 单向同步到 CNB，CNB 收到 push / tag_push 后触发。
+# 文档：https://docs.cnb.cool/zh/build/configuration.html
+#
+# 触发规则（与 GitHub 侧一致）：
+#   - push main        -> 镜像 tag: latest, sha-<短 commit>
+#   - push v* tag      -> 镜像 tag: 与 tag 同名（如 v1.2.3）
+# 制品库：docker.cnb.cool/<repo-slug>/asr-service-nano（非同名制品）
+#   实际地址：docker.cnb.cool/logyida/asr-service-nano
+# 拉取：docker login docker.cnb.cool -u cnb -p <访问令牌>
+#       docker pull docker.cnb.cool/logyida/asr-service-nano:latest
+
+# 构建脚本锚点：IMAGE_TAGS 为空格分隔的 tag 列表，一次构建打多个 tag；
+# buildx 远端缓存 buildcache 避免每次重装 torch/vllm（image-manifest/oci-mediatypes 为制品库要求）
+.build-script: &build-script |
+  IMAGE=${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/asr-service-nano
+  TAG_ARGS=""
+  for t in ${IMAGE_TAGS}; do TAG_ARGS="$TAG_ARGS -t ${IMAGE}:${t}"; done
+  docker buildx create --use --driver docker-container >/dev/null
+  docker buildx build \
+    --platform linux/amd64 \
+    -f Dockerfile.gpu \
+    ${TAG_ARGS} \
+    --cache-from type=registry,ref=${IMAGE}:buildcache \
+    --cache-to type=registry,ref=${IMAGE}:buildcache,mode=max,image-manifest=true,oci-mediatypes=true \
+    --push .
+  echo "pushed ${IMAGE}:{${IMAGE_TAGS// /,}}"
+
+main:
+  push:
+    - services:
+        - docker            # dind：自动 docker login 到 CNB 制品库，无需手动配 token
+      runner:
+        tags: cnb:arch:amd64
+        cpus: 16            # 16 核 / 32GiB，装 torch+vllm 够用
+      env:
+        IMAGE_TAGS: latest sha-${CNB_COMMIT_SHORT}
+      stages:
+        - name: build and push (latest, sha-<commit>)
+          timeout: 2h       # 无输出超时随 timeout 变为 2h；首次构建较久
+          script: *build-script
+
+"v*":
+  tag_push:
+    - services:
+        - docker
+      runner:
+        tags: cnb:arch:amd64
+        cpus: 16
+      env:
+        IMAGE_TAGS: ${CNB_BRANCH}
+      stages:
+        - name: build and push (tag)
+          timeout: 2h
+          script: *build-script

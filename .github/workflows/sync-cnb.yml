@@ -1,0 +1,29 @@
+# GitHub -> CNB 单向代码同步（CNB 官方 git-sync 插件，push 模式）
+# CNB 收到 push / tag_push 后，由仓库内的 .cnb.yml 自动构建镜像并推到 docker.cnb.cool
+# 插件说明：https://cnb.cool/cnb/plugins/tencentcom/git-sync
+# 前置：GitHub Secret CNB_TOKEN = CNB 访问令牌（需代码仓库读写权限）
+# 仓库保持只读镜像，不在 CNB 侧改代码，避免双向同步。
+name: Sync to CNB
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # 全量历史，否则推不过去
+
+      - name: Sync to CNB
+        uses: docker://tencentcom/git-sync
+        env:
+          PLUGIN_TARGET_URL: "https://cnb.cool/logyida/asr-service-nano.git"
+          PLUGIN_AUTH_TYPE: "https"
+          PLUGIN_USERNAME: "cnb" # CNB 访问令牌认证用户名固定为 cnb
+          PLUGIN_PASSWORD: ${{ secrets.CNB_TOKEN }}
+          PLUGIN_PUSH_TAGS: "true" # tag 一起同步，CNB 侧才会触发 v* 版本构建
+          PLUGIN_BRANCH: "main" # 只同步 main（tag 仍随 push_tags 同步）
