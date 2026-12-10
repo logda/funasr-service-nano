@@ -110,7 +110,7 @@
               │  └ asr:tasks Stream   消费者组 nano-workers │
               └────────────────────────────────────────┘
 
-  每实例本地：models/（模型卷，可共享只读）+ uploads/asr/（实例独立）
+  每实例本地：models/（模型卷，可共享只读）+ uploads/asr（宿主 uploads/shared，多实例共享卷 ★）
 ```
 
 要点：
@@ -122,7 +122,9 @@
   单卡提并发走实例内多 worker 线程：任务 A 在 GPU 解码时任务 B 在下载/VAD（CPU），
   vLLM 连续批处理自然合并两任务的段。
 - **Redis 是唯一事实源**：任务状态、结果、队列、租约全在 Redis；
-  实例本地无持久状态（上传文件用完即删），实例可随时增删。
+  实例本地无持久状态，实例可随时增删。文件生命周期分两类：`file_url` 下载文件
+  落盘在领取它的实例、用完即删；`file` 直传文件由接口落盘、随任务登记，须放在
+  **多实例共享卷**（任务可被任意实例领取），仅在任务终态后删除（重试复用，见 §4.6）。
 - **VAD 在 CPU**：与官方流式服务实践一致，避免与 GPU 推理抢资源；
   FSMN-VAD 模型可从老服务模型目录直接复制。
 - **AutoModelVLLM.generate() 不跑 VAD**：切段必须由 runtime 层显式完成，
@@ -170,7 +172,7 @@ asr-service-nano/
 │   └── test_smoke_fullchain.py      # 仅真实引擎链路，@pytest.mark.gpu，目标机跑 ★
 ├── wheels/                          # 离线 wheel 清单重做（删 sqlalchemy/aiosqlite，加 redis）★
 ├── models/                          # 本地模型目录（gitignore）
-├── uploads/asr/
+├── uploads/shared/                      # 宿主目录，挂载为各实例的 /app/uploads/asr ★
 ├── Dockerfile.gpu                   # 基于老服务模板改造（见 §7）★
 ├── docker-compose.gpu.yml           # 服务实例 ×N + redis + （可选）nginx ★
 ├── pyproject.toml / uv.lock         # 全新依赖锁定 ★
@@ -301,6 +303,10 @@ v2.0 新增契约语义（api-design.md 需同步）：
 | `task:{uuid}` | Hash | status / file_url / model / response_format / language / hotword / retry_count / max_retries / worker_id / file_path / result(JSON) / error / created_at / updated_at |
 | `asr:tasks` | Stream | 消息体 `task_id=<uuid>`；消费者组 `nano-workers`，消费者名 = INSTANCE_ID |
 
+`file_path` 语义：直传场景由 submit 在落盘后与任务在同一 Lua 脚本内写入（文件名即 `task_id`，
+杜绝"文件已写、任务未登记"的竞态），worker 领取后直接复用；`file_url` 场景提交时为空，
+worker 下载后回填到领取它的实例本地路径。两条路径的清理规则见 §4.6。
+
 **核心操作**：
 
 ```python
@@ -339,7 +345,8 @@ def get(task_id: str) -> dict | None:
    反复弄崩 worker 的音频不会在实例间无限击鼓传花。
 4. **重试分类**（file_utils/runtime 抛类型化异常）：
    - 可重试：下载超时、连接错误、5xx、引擎瞬时异常（OOM 等）；
-   - 不可重试：下载 4xx、音频解码失败、不支持的格式 → 直接 failed，不烧重试。
+   - 不可重试：下载 4xx、音频解码失败、不支持的格式、直传文件在本实例缺失
+     （`LocalFileMissing`：上传卷未共享或被外部清理，重试同样找不到）→ 直接 failed，不烧重试。
 5. Redis 整体丢失（卷损坏）= 任务历史丢失，服务空载自愈接新任务（§1.5 承诺），
    不做跨存储对账——单一事实源没有对账对象。
 
@@ -370,12 +377,22 @@ def get(task_id: str) -> dict | None:
 
 worker 线程循环：
   task_id = claim(INSTANCE_ID)          # BLOCK 5s，即到即领，无轮询延迟
-  → download_file(file_url)             # 加固版，见 §4.7
+  → 取音频（二选一）：
+      Hash.file_path 非空且本实例可见 → 直接复用（直传文件，跳过下载）
+      否则 download_file(file_url)     # 加固版，见 §4.7，回填 file_path
+      两者都不成立 → LocalFileMissing，不可重试
   → transcribe_local(path, hotword, language)
   → 组装 segments（speaker=None，毫秒→秒，与老服务同构）
   → complete(task_id, result)
   异常 → fail_or_retry(task_id, str(e), retryable=分类结果)
-  finally → remove_file(path)
+  finally → 清理：下载文件立即 remove_file；直传文件仅在任务已终态
+           （completed/failed）时删除，pending（待重试）保留供下次领取复用；
+           终态查询异常则保留并记 warning
+
+接口侧 submit（直传分支）：先生成 task_id → save_upload 流式落盘
+  `{UPLOAD_DIR}/{task_id}{ext}`（超过 MAX_UPLOAD_MB 删半截文件、413）
+  → submit_async(fields 含 file_path, task_id) 同一 Lua 原子登记；
+  登记 429/503/500 时删除已落盘文件，不留孤儿。
 
 优雅停机（SIGTERM / lifespan shutdown）：
   1. 置停止标志，worker 不再 claim（BLOCK 到期自然退出）
@@ -396,6 +413,10 @@ worker 线程循环：
 - 超时沿用 `DOWNLOAD_TIMEOUT_SEC=30`（连接+读分别设置）；
 - 异常类型化：`DownloadTimeout/DownloadHTTPError/DownloadTooLarge/SSRFBlocked`，
   供 §4.5 重试分类。
+- 直传落盘 `save_upload()` ★：submit 的 `file` 字段不经过下载与 SSRF 校验，直接
+  流式写入 `UPLOAD_DIR`（1MB 分块，累计超 `MAX_UPLOAD_MB` 即删文件抛 `UploadTooLarge`，
+  接口映射 413）；文件名固定为 `{task_id}{ext}`，扩展名仅接受 `^\.[a-z0-9]{1,8}$`
+  否则回退 `.wav`（防路径穿越）。
 
 ---
 
@@ -406,7 +427,8 @@ class Settings(BaseSettings):
     PROJECT_NAME: str = "ASR-Service-Nano"
     PORT: int = 8002                          # 实例 0；实例 n 用 8002+n
     ASR_API_KEY: str = ...                    # 独立密钥，多实例共享同一值
-    UPLOAD_DIR: str = "./uploads/asr"         # 实例独立目录
+    UPLOAD_DIR: str = "./uploads/asr"         # 须挂载为多实例共享卷（直传文件随任务被任意实例领取）★
+    MAX_UPLOAD_MB: int = 500                   # submit 直传 file 的大小上限，超出 413 ★
 
     # ===== Redis 任务层（v2.0 替代 DATABASE_URI；服务端基线 5.0.0 standalone）=====
     REDIS_URL: str = "redis://localhost:6379/0"   # 单实例直连，可指向内网既有 Redis 5.0.0
@@ -502,13 +524,15 @@ services:
       PORT: "8002"
       INSTANCE_ID: nano-0
       REDIS_URL: redis://redis:6379/0
+      MAX_UPLOAD_MB: "500"          # 直传上限 MB，超出 413 ★
     volumes:
       - ./models:/app/models:ro      # 模型卷可多实例共享只读
-      - ./uploads/inst0:/app/uploads/asr
+      - ./uploads/shared:/app/uploads/asr   # 上传卷多实例共享：直传文件须对领取者可见 ★
     depends_on: [redis]
     restart: always
     # deploy.resources.reservations.devices: gpu 0
   nano-1:                            # 有第二张卡才启用，同构，CUDA_VISIBLE_DEVICES=1, PORT=8003
+                                     # volumes 与 nano-0 同一宿主目录 uploads/shared ★
     ...
   # nginx（可选）：统一入口 8000 → 轮询 nano-0/1，TLS/限流在此层
 ```

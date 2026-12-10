@@ -10,6 +10,7 @@ def test_settings_defaults():
     assert s.TASK_TTL_SEC == 604800 and s.CLAIM_IDLE_SEC == 90
     assert s.MAX_PENDING_TASKS == 1000 and s.STREAM_KEY == "asr:tasks"
     assert s.CONSUMER_GROUP == "nano-workers" and s.MAX_DOWNLOAD_MB == 2048
+    assert s.MAX_UPLOAD_MB == 500
     assert s.INSTANCE_ID  # 缺省自动填 hostname-pid
 
 

@@ -68,7 +68,7 @@ def _submit_args(task_id: str, fields: dict) -> tuple[list, list]:
         "retry_count": "0",
         "max_retries": str(settings.MAX_RETRIES),
         "worker_id": "",
-        "file_path": "",
+        "file_path": fields.get("file_path", ""),  # 直传文件已落盘路径；空则 worker 走下载
         "result": "",
         "error": "",
         "created_at": now,
@@ -81,9 +81,12 @@ def _submit_args(task_id: str, fields: dict) -> tuple[list, list]:
     return [settings.STREAM_KEY, task_key(task_id)], argv
 
 
-def submit(client, fields: dict) -> str:
-    """原子登记任务：积压检查 → HSET pending → XADD。超限抛 BacklogFullError。"""
-    task_id = str(uuid.uuid4())
+def submit(client, fields: dict, task_id: str | None = None) -> str:
+    """原子登记任务：积压检查 → HSET pending → XADD。超限抛 BacklogFullError。
+
+    task_id 缺省内部生成；直传场景由调用方先生成（落盘文件以它命名）并传入。
+    """
+    task_id = task_id or str(uuid.uuid4())
     keys, argv = _submit_args(task_id, fields)
     ret = client.eval(_SUBMIT_LUA, len(keys), *keys, *argv)
     if ret == "BACKLOG_FULL":
@@ -91,8 +94,8 @@ def submit(client, fields: dict) -> str:
     return task_id
 
 
-async def submit_async(aclient, fields: dict) -> str:
-    task_id = str(uuid.uuid4())
+async def submit_async(aclient, fields: dict, task_id: str | None = None) -> str:
+    task_id = task_id or str(uuid.uuid4())
     keys, argv = _submit_args(task_id, fields)
     ret = await aclient.eval(_SUBMIT_LUA, len(keys), *keys, *argv)
     if ret == "BACKLOG_FULL":

@@ -8,7 +8,7 @@ import time
 import fakeredis
 import pytest
 
-from app.services import task_store
+from app.services import file_utils, task_store
 from app.services.file_utils import (
     DownloadConnectionError,
     DownloadHTTPError,
@@ -215,3 +215,71 @@ def test_worker_loop_heals_nogroup(r):
     pool._stop.set()
     t.join(timeout=6)
     assert healed, "claim 遇 NOGROUP 应自愈建组（组被删/FLUSHDB 后恢复）"
+
+
+# ===== 直传：复用已落盘文件 / 终态才清理 / 文件丢失 =====
+
+
+def _submit_claim_uploaded(r, path, instance_id="inst-a"):
+    task_store.ensure_group(r)
+    tid = task_store.submit(
+        r, {"file_url": "", "file_path": str(path), "language": "zh", "hotword": ""}
+    )
+    assert task_store.claim(r, instance_id) == tid
+    return tid
+
+
+def _no_download(url, task_uuid):
+    raise AssertionError("直传任务不应下载")
+
+
+def test_process_one_uses_uploaded_file_without_download(r, monkeypatch, tmp_path):
+    uploaded = tmp_path / "uploaded.wav"
+    uploaded.write_bytes(b"fake")
+    monkeypatch.setattr(asr_worker, "download_file", _no_download)
+    transcribed = []
+
+    def _transcribe(p, hotword=None, language=None):
+        transcribed.append(p)
+        return _NANO_OUT
+
+    monkeypatch.setattr(asr_worker, "transcribe_local", _transcribe)
+    tid = _submit_claim_uploaded(r, uploaded)
+    asr_worker.process_one(r, "inst-a", tid)
+    assert task_store.get(r, tid)["status"] == "completed"
+    assert transcribed == [str(uploaded)]
+    assert not uploaded.exists()  # 终态后清理
+
+
+def test_process_one_keeps_uploaded_file_until_terminal(r, monkeypatch, tmp_path):
+    uploaded = tmp_path / "uploaded.wav"
+    uploaded.write_bytes(b"fake")
+
+    def _oom(p, hotword=None, language=None):
+        raise EngineError("CUDA OOM")
+
+    monkeypatch.setattr(asr_worker, "transcribe_local", _oom)
+    tid = _submit_claim_uploaded(r, uploaded)
+    asr_worker.process_one(r, "inst-a", tid)  # 第 1 次：重试入队，文件须留给重试复用
+    h = task_store.get(r, tid)
+    assert h["status"] == "pending" and h["retry_count"] == "1"
+    assert uploaded.exists()
+
+    for _ in range(int(h["max_retries"])):  # 耗尽重试 → 终态 failed → 清理
+        assert task_store.claim(r, "inst-a") == tid
+        asr_worker.process_one(r, "inst-a", tid)
+    assert task_store.get(r, tid)["status"] == "failed"
+    assert not uploaded.exists()
+
+
+def test_process_one_missing_uploaded_file_fails_without_retry(r, monkeypatch):
+    monkeypatch.setattr(asr_worker, "download_file", _no_download)
+    tid = _submit_claim_uploaded(r, "/nonexistent/uploaded.wav")
+    asr_worker.process_one(r, "inst-a", tid)
+    h = task_store.get(r, tid)
+    assert h["status"] == "failed" and h["retry_count"] == "0"
+    assert "missing" in h["error"]
+
+
+def test_local_file_missing_not_retryable():
+    assert not asr_worker._retryable(file_utils.LocalFileMissing("gone"))

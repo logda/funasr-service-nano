@@ -16,7 +16,7 @@ class Settings(BaseSettings):
     HOST: str = "0.0.0.0"
     PORT: int = 8002  # 实例 0；实例 n 用 8002+n
 
-    UPLOAD_DIR: str = "./uploads/asr"  # 实例独立目录
+    UPLOAD_DIR: str = "./uploads/asr"  # 直传文件须多实例共享；下载文件各实例落盘后即删
 
     # ===== Redis 任务层（v2.0 替代 DATABASE_URI；服务端基线 5.0.0 standalone）=====
     REDIS_URL: str = "redis://localhost:6379/0"  # 单实例直连，可指向内网既有 Redis 5.0.0
@@ -53,6 +53,7 @@ class Settings(BaseSettings):
     DOWNLOAD_TIMEOUT_SEC: int = 30
     MAX_DOWNLOAD_MB: int = 2048
     DOWNLOAD_ALLOW_HOSTS: str = ""  # SSRF 白名单（逗号分隔），内网音源必填
+    MAX_UPLOAD_MB: int = 500  # submit 直传 file 的大小上限（接口层映射 413）
 
     LOG_LEVEL: str = "INFO"
 

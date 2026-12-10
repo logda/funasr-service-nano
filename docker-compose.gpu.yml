@@ -21,11 +21,13 @@ services:
       INSTANCE_ID: nano-0
       REDIS_URL: redis://redis:6379/0
       ASR_API_KEY: ${ASR_API_KEY:-sk-your-nano-key}
+      MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-500}
     ports:
       - "8002:8002"
     volumes:
       - ./models:/app/models:ro        # 模型卷多实例共享只读（须已预热）
-      - ./uploads/inst0:/app/uploads/asr
+      # 上传目录须多实例共享：任务可被任意实例领取，直传文件须对领取者可见
+      - ./uploads/shared:/app/uploads/asr
     depends_on:
       - redis
     restart: always
@@ -43,7 +45,7 @@ services:
   #   PORT: "8003"
   #   INSTANCE_ID: nano-1
   #   ports: ["8003:8003"]
-  #   volumes: ./uploads/inst1:/app/uploads/asr
+  #   volumes: ./uploads/shared:/app/uploads/asr  # 与 nano-0 同一宿主目录
   #   device_ids: ["1"]
   #
   # nginx（可选）：统一入口 8000 → 轮询 nano-0/1，TLS/限流在此层

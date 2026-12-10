@@ -114,7 +114,7 @@ cd "$$(dirname "$$0")"
 docker load -i image-$(IMAGE_TAG).tar.gz
 docker load -i redis-5.0-alpine.tar.gz
 test -f .env || cp .env.example .env   # 部署前请修改 ASR_API_KEY
-mkdir -p uploads/inst0
+mkdir -p uploads/shared
 test -d models/FunAudioLLM || echo "警告: models/FunAudioLLM 不存在，请拷贝已预热的 Nano 模型（含 Qwen3-0.6B-vllm/）"
 test -d models/iic || echo "警告: models/iic 不存在，请拷贝 fsmn-vad 模型"
 NANO_IMAGE_TAG=$(IMAGE_TAG) docker compose -f docker-compose.gpu.yml up -d --no-build

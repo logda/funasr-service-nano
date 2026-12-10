@@ -7,15 +7,16 @@ import asyncio
 import json
 import logging
 import uuid
-from typing import List
+from typing import List, Optional
 
 import redis.exceptions
-from fastapi import APIRouter, Depends, Form, HTTPException, Request, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
 
 from app.core.metrics import PENDING_DEPTH, TASKS_SUBMITTED
 from app.core.security import verify_bearer
 from app.schemas.asr import HealthResponse, SubmitResponse, TaskResult
 from app.services import task_store
+from app.services.file_utils import UploadTooLarge, remove_file, save_upload
 from app.services.nano_runtime import get_status
 
 logger = logging.getLogger(__name__)
@@ -55,7 +56,9 @@ async def health() -> HealthResponse:
 )
 async def submit_transcription(
     request: Request,
-    file_url: str = Form(..., description="Audio file download URL"),
+    # ★ 老服务必填；nano 可选：与直传 file 二选一（仅传 file_url 的老调用方不受影响）
+    file_url: str = Form("", description="Audio file download URL; required unless file is uploaded"),
+    file: Optional[UploadFile] = File(None, description="Direct audio upload; alternative to file_url"),
     # ★ 老服务必填；nano 可选且仅接受 fun-asr-nano（api-design §3.3）
     model: str = Form("fun-asr-nano", description="Only 'fun-asr-nano' is served"),
     response_format: str = Form("json", description="json | verbose_json | text"),
@@ -78,32 +81,54 @@ async def submit_transcription(
                 "route Paraformer/diarization tasks to asr-service-align (port 8001)."
             ),
         )
-    logger.info(
-        f"[submit] file_url={file_url} model={model} response_format={response_format} "
-        f"language={language} hotword_chars={len(hotword or '')}"
-    )
-    try:
-        task_id = await task_store.submit_async(
-            request.app.state.redis,
-            {
-                "file_url": file_url,
-                "model": model,
-                "response_format": response_format or "json",
-                "language": language or "",
-                "hotword": (hotword or "").strip(),
-            },
+    if not file_url and file is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Either file_url or file is required",
         )
+    if file_url and file is not None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Provide only one of file_url or file",
+        )
+    logger.info(
+        f"[submit] file_url={file_url} upload={file is not None} model={model} "
+        f"response_format={response_format} language={language} hotword_chars={len(hotword or '')}"
+    )
+    fields = {
+        "file_url": file_url,
+        "model": model,
+        "response_format": response_format or "json",
+        "language": language or "",
+        "hotword": (hotword or "").strip(),
+    }
+    task_id: Optional[str] = None
+    if file is not None:
+        # 先定 task_id（落盘文件以它命名）；本地路径随任务原子写入，worker 领取即可见
+        task_id = str(uuid.uuid4())
+        try:
+            fields["file_path"] = await save_upload(file, task_id)
+        except UploadTooLarge:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail="Uploaded file exceeds MAX_UPLOAD_MB",
+            )
+    try:
+        task_id = await task_store.submit_async(request.app.state.redis, fields, task_id=task_id)
     except task_store.BacklogFullError:
+        remove_file(fields.get("file_path"))  # 登记失败不留孤儿文件
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail="Too many pending tasks; retry later",
         )
     except (redis.exceptions.ConnectionError, redis.exceptions.TimeoutError):
+        remove_file(fields.get("file_path"))
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Task store unavailable",
         )
     except Exception as e:
+        remove_file(fields.get("file_path"))
         logger.error(f"[submit] failed to create task: {e}", exc_info=True)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,

@@ -51,7 +51,7 @@
   ```
 
 - `ASR_API_KEY` 为 nano 服务**独立密钥**（`.env` 配置），与老服务密钥不通用。
-- `/` 与 `/health` 不鉴权（供负载均衡/容器编排探活）。
+- `/` 与 `/health`、`/live`、`/ready` 不鉴权（供负载均衡/容器编排探活）。
 
 失败响应（HTTP 401，带 `WWW-Authenticate: Bearer` 头）：
 
@@ -73,19 +73,34 @@ Content-Type: multipart/form-data
 Authorization: Bearer <ASR_API_KEY>
 ```
 
-表单字段（`application/x-www-form-urlencoded` 亦可，FastAPI Form 兼容）：
+表单字段（`file_url` 路径 `application/x-www-form-urlencoded` 亦可；直传 `file` 必须
+`multipart/form-data`）：
 
 | 字段 | 类型 | 必填 | 默认 | 说明 |
 |---|---|---|---|---|
-| `file_url` | string | 是 | — | 音频文件下载 URL（http/https），worker 侧下载，超时 30s |
+| `file_url` | string | 与 `file` 二选一 ★ | `""` | 音频文件下载 URL（http/https），worker 侧下载，超时 30s |
+| `file` | binary ★ 新增 | 与 `file_url` 二选一 | — | 直接上传音频文件。服务端以 `{task_id}{ext}` 落盘，worker 直接读取，不经下载与 SSRF 校验。大小上限 `MAX_UPLOAD_MB`（默认 500MB，超出 413，见 §7.1） |
 | `model` | string | 否 ★ | `"fun-asr-nano"` | 模型名。老服务此字段必填；nano 给默认值。仅接受 `"fun-asr-nano"`，其它值返回 400（见 §3.3） |
 | `response_format` | string | 否 | `"json"` | `json \| verbose_json \| text`。与老服务一致：仅登记透传，当前所有格式均返回同一 JSON 结构 |
 | `language` | string | 否 | `""` | 语言代码：`zh` / `en` / `ja` / `yue` / `ko` 等；空值 → 引擎 `auto` 自动检测。内部映射见 §3.4 |
 | `hotword` | string | 否 | `""` | 热词串，空格/逗号等多分隔符切分；空值回退 `DEFAULT_HOTWORDS`。清洗规则见 §3.5 |
 | `timestamp_granularities` | string[] | 否 | `[]` | 与老服务一致：仅登记，当前只支持段级输出；`word` 请求不会报错但不改变响应结构（字级时间戳在 runtime 内部产出，见 §6） |
 
-★ 与老服务的请求差异仅两处：`model` 变为可选且默认 `"fun-asr-nano"`；
-`language` 新增内部映射（对调用方透明）。其余字段名、类型、默认值不变。
+★ 与老服务的请求差异三处：`model` 变为可选且默认 `"fun-asr-nano"`；
+`language` 新增内部映射（对调用方透明）；`file_url` 由必填改为与新增的 `file` 二选一
+（老服务调用方只传 `file_url`，行为不变）。其余字段名、类型、默认值不变。
+
+`file_url` / `file` 校验（★ 均先于落盘与任务登记，被拒绝的请求不产生任务记录、不留文件）：
+
+| 情形 | HTTP | detail |
+|---|---|---|
+| 两者都未提供 | 400 | `Either file_url or file is required` |
+| 两者同时提供 | 400 | `Provide only one of file_url or file` |
+| `file` 超过 `MAX_UPLOAD_MB` | 413 | `Uploaded file exceeds MAX_UPLOAD_MB` |
+
+直传文件扩展名取自上传文件名后缀并转小写；不符合 `^\.[a-z0-9]{1,8}$`
+（含路径穿越字符、无后缀、超长后缀）时统一回退 `.wav`。音频格式仍由引擎侧
+ffmpeg 兜底解码，服务端不做格式白名单。
 
 ### 3.2 成功响应（HTTP 200）
 
@@ -157,6 +172,17 @@ curl -X POST "http://localhost:8002/v1/audio/transcriptions-asyn/submit" \
   -F "model=fun-asr-nano" \
   -F "language=zh" \
   -F "hotword=希壤,数智人,希壤元宇宙"
+```
+
+★ 直传录音文件（与 `file_url` 二选一，隔离环境/无内网音源时使用）：
+
+```bash
+curl -X POST "http://localhost:8002/v1/audio/transcriptions-asyn/submit" \
+  -H "Authorization: Bearer $NANO_API_KEY" \
+  -F "file=@/path/to/meeting_001.mp3" \
+  -F "language=zh"
+
+# 用返回的 task_id 轮询（§4.5），期望 task_status=completed 且 text 非空
 ```
 
 ---
@@ -351,11 +377,18 @@ runtime 产出的字级 `timestamp`（毫秒对）本期仅落库/日志留存�
 | HTTP | 端点 | 触发条件 | detail 示例 |
 |---|---|---|---|
 | 400 | submit | `model` 非 `fun-asr-nano` ★ | `Unsupported model 'xxx'. ...` |
+| 400 | submit | `file_url` 与 `file` 都未提供 ★ | `Either file_url or file is required` |
+| 400 | submit | `file_url` 与 `file` 同时提供 ★ | `Provide only one of file_url or file` |
 | 400 | query | `task_id` 非 UUID 格式 | `Invalid task_id format` |
 | 401 | submit/query | Bearer 格式错误或密钥不匹配 | `Invalid API key` |
-| 404 | query | 任务不存在（含跨服务查 ID：nano DB 独立，老服务 task_id 在此必 404） | `Task not found` |
-| 422 | submit/query | 必填字段缺失（`file_url`、`task_id`、Authorization 头） | FastAPI 标准校验错误体 |
-| 500 | submit | 任务落库失败 | `Failed to submit task` |
+| 404 | query | 任务不存在（含跨服务查 ID：nano 任务层独立，老服务 task_id 在此必 404；含终态 TTL 过期） | `Task not found` |
+| 413 | submit | 直传 `file` 超过 `MAX_UPLOAD_MB` ★ | `Uploaded file exceeds MAX_UPLOAD_MB` |
+| 422 | submit/query | 必填字段缺失（`task_id`、Authorization 头） | FastAPI 标准校验错误体 |
+| 429 | submit | 积压超过 `MAX_PENDING_TASKS` ★ | `Too many pending tasks; retry later` |
+| 500 | submit | 任务登记失败 | `Failed to submit task` |
+| 503 | submit/query | Redis 不可用 ★ | `Task store unavailable` |
+
+★ 直传场景下 429/500/503 发生在文件落盘之后时，服务端同时删除已落盘文件，不留孤儿文件。
 
 ### 7.2 任务级失败（HTTP 200 + `task_status="failed"`）
 
@@ -367,6 +400,7 @@ runtime 产出的字级 `timestamp`（毫秒对）本期仅落库/日志留存�
 | 音频不可解码 | ffmpeg 兜底后仍失败 | 同上（确定性失败也会耗尽重试，与老服务一致） |
 | 引擎异常 | CUDA OOM / 加载失败（`available=false`） | 同上 |
 | 重启中断 | `Interrupted by service restart; retry limit exhausted` | 不重试，直接 failed |
+| 直传文件缺失 ★ | `audio file missing on this instance: ...`（上传卷未共享或文件被外部清理） | 不重试，直接 failed；重新上传提交 |
 
 客户端重试建议：`failed` 为终态，重新提交需再次调用 submit（生成新 task_id）；
 对确定性失败（404 音源、格式损坏）不应盲目重投。
@@ -418,7 +452,10 @@ def get_status() -> dict:
 
 1. submit 缺省 `model` → 200，落库 model 为 `fun-asr-nano`；
 2. submit 传老服务模型名 → 400，且不产生任务记录；
-3. submit 缺 `file_url` → 422；缺/错 Authorization → 422/401；
+3. `file_url` 与 `file` 都缺 → 400、同时传 → 400，均不产生任务记录；缺/错 Authorization → 422/401；
+3a. ★ 直传 `file` → 200，任务 `file_path` 为 `{UPLOAD_DIR}/{task_id}{ext}` 且文件内容一致、`file_url` 为空；
+3b. ★ 直传超过 `MAX_UPLOAD_MB` → 413，无任务记录、上传目录无半截文件；
+3c. ★ 直传后任务登记失败（Redis 不可用 503 / 积压 429）→ 已落盘文件被删除；
 4. query 非法 UUID → 400；不存在 → 404；
 5. pending/processing/completed/failed 四态响应字段集与 §4.3 一致；
 6. completed 响应 `segments[].speaker` 为 `null` 且 schema 校验通过；

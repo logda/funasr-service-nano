@@ -7,6 +7,14 @@ Dockerfile 无法在本机做 GPU 全量构建，用静态断言钉住关键不�
 from pathlib import Path
 
 DOCKERFILE = Path(__file__).resolve().parents[1] / "Dockerfile.gpu"
+COMPOSE = Path(__file__).resolve().parents[1] / "docker-compose.gpu.yml"
+
+
+def test_compose_passes_upload_limit_and_shares_uploads():
+    """直传：上传上限须透传进容器；上传目录须多实例共享（任务可被任意实例领取）。"""
+    text = COMPOSE.read_text()
+    assert "MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-500}" in text
+    assert "./uploads/inst0" not in text and "./uploads/inst1" not in text
 
 
 def test_gpu_deps_install_into_service_venv():

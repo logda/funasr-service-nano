@@ -4,7 +4,9 @@
 同时覆盖白名单路径本身。
 """
 
+import asyncio
 import http.server
+import os
 import threading
 
 import pytest
@@ -180,3 +182,49 @@ def test_dns_rebinding_pinned_to_vetted_ip(monkeypatch):
         download_file("http://rebind.example/a.wav", "t-rebind")
     assert seen == ["93.184.216.34"]  # 连接阶段复用校验时的公网解析，未被 rebinding
     assert calls["n"] == 1  # 仅校验时解析一次
+
+
+# ===== 直传落盘（submit 的 file 参数）：分块写盘 / 上限 / 文件名防穿越 =====
+
+
+def _upload(filename, data=AUDIO):
+    from io import BytesIO
+
+    from starlette.datastructures import UploadFile
+
+    return UploadFile(file=BytesIO(data), filename=filename)
+
+
+def test_save_upload_writes_file_and_lowers_ext():
+    path = asyncio.run(file_utils.save_upload(_upload("rec.WAV"), "t-up"))
+    assert path == os.path.join(settings.UPLOAD_DIR, "t-up.wav")
+    with open(path, "rb") as f:
+        assert f.read() == AUDIO
+
+
+def test_save_upload_enforces_cap_across_chunks(monkeypatch):
+    monkeypatch.setattr(settings, "MAX_UPLOAD_MB", 1)  # 实收 2MB > 1MB 上限
+    big = b"x" * (2 * 1024 * 1024)
+    with pytest.raises(file_utils.UploadTooLarge):
+        asyncio.run(file_utils.save_upload(_upload("big.wav", big), "t-big"))
+    assert not os.path.exists(os.path.join(settings.UPLOAD_DIR, "t-big.wav"))  # 半截文件已清理
+
+
+@pytest.mark.parametrize("filename", ["a.wav/../../evil.wav", "../../evil.mp3", "", None])
+def test_save_upload_filename_cannot_escape_upload_dir(filename):
+    path = asyncio.run(file_utils.save_upload(_upload(filename), "t-trav"))
+    assert os.path.dirname(path) == settings.UPLOAD_DIR
+    assert os.path.basename(path) in ("t-trav.wav", "t-trav.mp3")
+    assert os.path.exists(path)
+
+
+def test_save_upload_cleans_partial_file_on_read_error():
+    class _Broken:
+        filename = "a.wav"
+
+        async def read(self, size=-1):
+            raise OSError("disk read error")
+
+    with pytest.raises(OSError):
+        asyncio.run(file_utils.save_upload(_Broken(), "t-broken"))
+    assert not os.path.exists(os.path.join(settings.UPLOAD_DIR, "t-broken.wav"))

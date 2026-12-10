@@ -1,5 +1,8 @@
 """API 契约测试（api-design §9 清单）：httpx TestClient + fakeredis，mock runtime 无 GPU。"""
 
+import os
+
+import pytest
 import redis.exceptions
 
 from app.core.config import settings
@@ -7,6 +10,82 @@ from app.services import task_store
 
 SUBMIT = "/v1/audio/transcriptions-asyn/submit"
 QUERY = "/v1/audio/transcriptions-asyn/query"
+AUDIO = b"RIFF-fake-audio-bytes"
+
+
+@pytest.fixture(autouse=True)
+def _upload_dir(tmp_path, monkeypatch):
+    # 每个用例独立上传目录：落盘文件不跨用例残留
+    monkeypatch.setattr(settings, "UPLOAD_DIR", str(tmp_path / "uploads"))
+
+
+# ===== 直传 file 与 file_url 二选一 =====
+
+
+def test_submit_neither_file_nor_url_400_no_record(client, auth_headers, fake_r):
+    resp = client.post(SUBMIT, data={}, headers=auth_headers)
+    assert resp.status_code == 400
+    assert resp.json()["detail"] == "Either file_url or file is required"
+    assert fake_r.keys("task:*") == []  # 校验先于落库
+
+
+def test_submit_file_and_url_both_400_no_record(client, auth_headers, fake_r):
+    resp = client.post(
+        SUBMIT,
+        data={"file_url": "https://x/a.wav"},
+        files={"file": ("a.wav", AUDIO, "audio/wav")},
+        headers=auth_headers,
+    )
+    assert resp.status_code == 400
+    assert resp.json()["detail"] == "Provide only one of file_url or file"
+    assert fake_r.keys("task:*") == []
+    assert not os.path.exists(settings.UPLOAD_DIR)  # 未落盘
+
+
+def test_submit_file_upload_stores_local_path(client, auth_headers, fake_r):
+    resp = client.post(
+        SUBMIT, files={"file": ("rec.mp3", AUDIO, "audio/mpeg")}, headers=auth_headers
+    )
+    assert resp.status_code == 200
+    tid = resp.json()["task_id"]
+    h = task_store.get(fake_r, tid)
+    assert h["status"] == "pending" and h["model"] == "fun-asr-nano"
+    assert h["file_url"] == ""
+    assert h["file_path"] == os.path.join(settings.UPLOAD_DIR, f"{tid}.mp3")  # 与任务原子写入
+    with open(h["file_path"], "rb") as f:
+        assert f.read() == AUDIO
+
+
+def test_submit_file_too_large_413(client, auth_headers, fake_r, monkeypatch):
+    monkeypatch.setattr(settings, "MAX_UPLOAD_MB", 0)
+    resp = client.post(
+        SUBMIT, files={"file": ("a.wav", AUDIO, "audio/wav")}, headers=auth_headers
+    )
+    assert resp.status_code == 413
+    assert resp.json()["detail"] == "Uploaded file exceeds MAX_UPLOAD_MB"
+    assert fake_r.keys("task:*") == []
+    assert os.listdir(settings.UPLOAD_DIR) == []  # 半截文件已清理
+
+
+def test_submit_file_removed_when_task_store_down(client, auth_headers, monkeypatch):
+    def _down(*a, **k):
+        raise redis.exceptions.ConnectionError("redis down")
+
+    monkeypatch.setattr(client.app.state.redis, "eval", _down)
+    resp = client.post(
+        SUBMIT, files={"file": ("a.wav", AUDIO, "audio/wav")}, headers=auth_headers
+    )
+    assert resp.status_code == 503
+    assert os.listdir(settings.UPLOAD_DIR) == []  # 登记失败不留孤儿文件
+
+
+def test_submit_file_removed_when_backlog_full(client, auth_headers, monkeypatch):
+    monkeypatch.setattr(settings, "MAX_PENDING_TASKS", 0)
+    resp = client.post(
+        SUBMIT, files={"file": ("a.wav", AUDIO, "audio/wav")}, headers=auth_headers
+    )
+    assert resp.status_code == 429
+    assert os.listdir(settings.UPLOAD_DIR) == []
 
 
 def test_submit_default_model(client, auth_headers, fake_r):
@@ -25,10 +104,6 @@ def test_submit_wrong_model_400_no_record(client, auth_headers, fake_r):
     assert resp.status_code == 400
     assert "asr-service-align" in resp.json()["detail"]
     assert fake_r.keys("task:*") == []  # 校验先于落库
-
-
-def test_submit_missing_file_url_422(client, auth_headers):
-    assert client.post(SUBMIT, data={}, headers=auth_headers).status_code == 422
 
 
 def test_missing_auth_422(client):

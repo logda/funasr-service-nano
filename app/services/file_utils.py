@@ -3,23 +3,30 @@
 异常分类供任务层重试判定（架构 §4.5 规则 4）：
 - 可重试：DownloadTimeout / DownloadConnectionError / DownloadHTTPError(5xx)
 - 不可重试：DownloadHTTPError(4xx) / DownloadTooLarge / SSRFBlocked
+
+submit 的 file 直传走 save_upload 落盘（不经过下载与 SSRF 校验），上限 MAX_UPLOAD_MB。
 """
 
 import ipaddress
 import logging
 import os
+import re
 import socket
 import threading
 from typing import Optional
 from urllib.parse import urljoin, urlparse
 
 import requests
+from starlette.datastructures import UploadFile
 
 from app.core.config import settings
 
 logger = logging.getLogger(__name__)
 
 _MAX_REDIRECTS = 3
+_UPLOAD_CHUNK = 1024 * 1024
+# 直传文件仅保留安全扩展名，其余回退 .wav（防客户端文件名路径穿越）
+_SAFE_EXT_RE = re.compile(r"\.[a-z0-9]{1,8}")
 
 # DNS rebinding 防护（I5）：SSRF 校验时的解析结果钉住到连接阶段。
 # 线程局部 pins 仅在下载窗口生效；其它线程/主机透传原解析器，无全局副作用。
@@ -63,6 +70,14 @@ class DownloadTooLarge(DownloadError):
 
 class SSRFBlocked(DownloadError):
     """目标解析到环回/私网/链路本地等地址且不在白名单（不可重试）。"""
+
+
+class UploadTooLarge(DownloadError):
+    """直传文件实际字节数超过 MAX_UPLOAD_MB（接口层映射 413）。"""
+
+
+class LocalFileMissing(DownloadError):
+    """任务登记的直传文件在本实例不存在（卷未共享/被清理）——不可重试。"""
 
 
 def _check_ssrf(url: str) -> Optional[list]:
@@ -163,6 +178,32 @@ def download_file(file_url: str, task_uuid: str) -> str:
         return file_path
 
     raise DownloadError(f"more than {_MAX_REDIRECTS} redirects for {file_url}")
+
+
+def _upload_ext(filename: Optional[str]) -> str:
+    """取安全扩展名（小写字母数字，≤8 位）；不匹配回退 .wav。"""
+    ext = os.path.splitext(os.path.basename(filename or ""))[1].lower()
+    return ext if _SAFE_EXT_RE.fullmatch(ext) else ".wav"
+
+
+async def save_upload(file: UploadFile, task_uuid: str) -> str:
+    """直传音频分块落盘到实例上传目录，返回本地路径；超限/写入异常清理半截文件。"""
+    os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
+    file_path = os.path.join(settings.UPLOAD_DIR, f"{task_uuid}{_upload_ext(file.filename)}")
+    max_bytes = settings.MAX_UPLOAD_MB * 1024 * 1024
+    received = 0
+    try:
+        with open(file_path, "wb") as f:
+            while chunk := await file.read(_UPLOAD_CHUNK):
+                received += len(chunk)
+                if received > max_bytes:
+                    raise UploadTooLarge(f"stream exceeds {max_bytes} bytes")
+                f.write(chunk)
+    except BaseException:  # 含客户端断连的 CancelledError
+        remove_file(file_path)  # 不留半截文件
+        raise
+    logger.info(f"[upload] task={task_uuid} saved. size={received}")
+    return file_path
 
 
 def remove_file(file_path: Optional[str]) -> None:

@@ -57,6 +57,39 @@ def test_get_missing_returns_none(r):
     assert task_store.get(r, "no-such-id") is None
 
 
+# ===== 直传：接口层先落盘再登记，本地路径须与任务原子写入（worker 领取即可见） =====
+
+_UPLOADED_ID = "11111111-2222-4333-8444-555555555555"
+
+
+def test_submit_keeps_given_id_and_local_file(r):
+    tid = task_store.submit(
+        r, _fields(file_url="", file_path="/uploads/x.wav"), task_id=_UPLOADED_ID
+    )
+    assert tid == _UPLOADED_ID
+    h = r.hgetall(f"task:{_UPLOADED_ID}")
+    assert h["file_path"] == "/uploads/x.wav" and h["file_url"] == ""
+    assert h["status"] == "pending"
+
+
+def test_submit_async_keeps_given_id_and_local_file(fake_server):
+    async def _run():
+        ar = fakeredis.aioredis.FakeRedis(server=fake_server, decode_responses=True)
+        tid = await task_store.submit_async(
+            ar, _fields(file_url="", file_path="/uploads/x.mp3"), task_id=_UPLOADED_ID
+        )
+        assert tid == _UPLOADED_ID
+        assert (await task_store.get_async(ar, tid))["file_path"] == "/uploads/x.mp3"
+        await ar.aclose()
+
+    asyncio.run(_run())
+
+
+def test_submit_local_path_absent_stays_empty(r):
+    h = task_store.get(r, task_store.submit(r, _fields()))
+    assert h["file_path"] == ""  # file_url 任务无本地文件，worker 走下载
+
+
 def test_get_returns_hash(r):
     tid = task_store.submit(r, _fields())
     h = task_store.get(r, tid)

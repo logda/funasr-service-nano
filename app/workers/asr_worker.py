@@ -1,5 +1,6 @@
-"""Streams worker 池（架构 §4.3/§4.4）：领取→下载→转写→组装→终态。
+"""Streams worker 池（架构 §4.3/§4.4）：领取→取音频→转写→组装→终态。
 
+- 音频来源二选一：直传文件已随任务落盘则直接复用（终态后才清理），否则按 file_url 下载（用完即删）；
 - 每实例 MAX_CONCURRENT_TASKS 个 worker 线程 + 1 个 reaper 线程（daemon）；
 - 在途任务每 HEARTBEAT_INTERVAL_SEC 续租（renew），防被 reaper 误回收；
 - 优雅停机：置停止标志→worker BLOCK 到期退出→join 上限 DRAIN_TIMEOUT_SEC；
@@ -7,6 +8,7 @@
 """
 
 import logging
+import os
 import threading
 import time
 from typing import Optional
@@ -21,6 +23,7 @@ from app.services.file_utils import (
     DownloadHTTPError,
     DownloadTimeout,
     DownloadTooLarge,
+    LocalFileMissing,
     SSRFBlocked,
     download_file,
     remove_file,
@@ -38,9 +41,20 @@ def _retryable(exc: Exception) -> bool:
         return True
     if isinstance(exc, DownloadHTTPError):
         return exc.status_code >= 500
-    if isinstance(exc, (DownloadTooLarge, SSRFBlocked, AudioDecodeError)):
+    if isinstance(exc, (DownloadTooLarge, SSRFBlocked, AudioDecodeError, LocalFileMissing)):
         return False
     return True
+
+
+def _remove_uploaded_when_terminal(client, task_id: str, file_path: str) -> None:
+    """直传文件仅在任务终态后删除：重试/被回收重派时复用同一文件，不重复上传。"""
+    try:
+        h = task_store.get(client, task_id)
+    except Exception as exc:
+        logger.warning(f"[cleanup] 终态查询失败，保留直传文件 {file_path}: {exc}")
+        return
+    if h is None or h["status"] in ("completed", "failed"):
+        remove_file(file_path)
 
 
 class _Heartbeat:
@@ -105,9 +119,16 @@ def process_one(client, instance_id: str, task_id: str) -> None:
     heartbeat = _Heartbeat(client, instance_id, task_id)
     heartbeat.start()
     file_path: Optional[str] = None
+    # 直传文件已随任务登记落盘（上传目录多实例共享）：存在即复用，否则回退 file_url 下载
+    preplaced = h.get("file_path") or ""
     try:
-        file_path = download_file(h["file_url"], task_id)
-        client.hset(task_store.task_key(task_id), "file_path", file_path)  # 观测用
+        if preplaced and os.path.exists(preplaced):
+            file_path = preplaced
+        elif h.get("file_url"):
+            file_path = download_file(h["file_url"], task_id)
+            client.hset(task_store.task_key(task_id), "file_path", file_path)  # 观测用
+        else:
+            raise LocalFileMissing(f"audio file missing on this instance: {preplaced or '(none)'}")
         data = transcribe_local(file_path, hotword=h.get("hotword") or None, language=h.get("language") or None)
         result = _build_result(task_id, data, h.get("language", ""))
         if task_store.complete(client, task_id, result, msg_id=msg_id):
@@ -129,7 +150,10 @@ def process_one(client, instance_id: str, task_id: str) -> None:
             logger.warning(f"[worker] task {task_id} 已被回收/重派，丢弃过期失败")
     finally:
         heartbeat.stop()
-        remove_file(file_path)
+        if file_path is not None and file_path == preplaced:
+            _remove_uploaded_when_terminal(client, task_id, file_path)
+        else:
+            remove_file(file_path)
 
 
 class WorkerPool:
