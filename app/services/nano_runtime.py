@@ -147,9 +147,6 @@ _available = False
 _timestamp_available = True
 _engine_lock = threading.Lock()
 _vad_lock = threading.Lock()
-# vLLM 离线 LLM.generate 非线程安全：各调用共享同一请求/输出队列，并发进入会互相取走对方的输出
-# （条数错位 → IndexError / 串任务 / 卡死）。GPU 解码串行，下载/解码/VAD 仍在锁外并行。
-_generate_lock = threading.Lock()
 
 _SAMPLE_RATE = 16000
 
@@ -161,15 +158,15 @@ def _local_model_dir(model_id: str) -> str:
 
 
 def _build_engine():
-    """构造 AutoModelVLLM（拆分引擎路径 A）。仅在 _get_engine 锁内调用。"""
-    from funasr import AutoModelVLLM
+    """构造 Nano 引擎（LLM 解码走 vLLM 在线引擎）。仅在 _get_engine 锁内调用。"""
+    from app.services.nano_engine import build_nano_engine
 
-    return AutoModelVLLM(
-        model=_local_model_dir(settings.NANO_MODEL),
+    return build_nano_engine(
+        model_dir=_local_model_dir(settings.NANO_MODEL),
+        device=settings.NANO_DEVICE,
         gpu_memory_utilization=settings.GPU_MEMORY_UTILIZATION,
         tensor_parallel_size=settings.TENSOR_PARALLEL_SIZE,
         max_model_len=settings.MAX_MODEL_LEN,
-        device=settings.NANO_DEVICE,
     )
 
 
@@ -186,9 +183,12 @@ def _get_engine():
         except Exception as exc:
             _available = False
             raise EngineError(f"引擎初始化失败: {exc}") from exc
-        # CTC 禁用探测：引擎显式报禁用才降级，探测不到默认 True（架构 §7.3）
-        disabled = bool(getattr(engine, "disable_timestamp", False))
-        _timestamp_available = settings.TIMESTAMP_ENABLED and not disabled
+        # 对齐能力：引擎同时具备 CTC 解码器和分词器才能产出字级时间戳（架构 §7.3）
+        align_ready = (
+            getattr(engine, "ctc_decoder", None) is not None
+            and getattr(engine, "ctc_tokenizer", None) is not None
+        )
+        _timestamp_available = bool(align_ready)
         _engine = engine
         _available = True
         return _engine
@@ -304,8 +304,11 @@ def transcribe_local(
     if hotwords:
         kwargs["hotwords"] = hotwords
     try:
-        with _generate_lock:
-            results = engine.generate([w for _, _, w in segments], **kwargs)
+        # 每个请求带独立编号，多个 worker 线程可以同时调用
+        results = engine.generate([w for _, _, w in segments], **kwargs)
+    except TimeoutError as exc:
+        # 超时的请求已被中止；任务按可重试处理
+        raise EngineError("推理超时") from exc
     except Exception as exc:
         raise EngineError(f"推理失败: {exc}") from exc
 
@@ -316,7 +319,7 @@ def transcribe_local(
                 "text": res.get("text", ""),
                 "start": start,
                 "end": end,
-                "timestamp": offset_timestamps(res.get("timestamp") or [], start),
+                "timestamp": word_timestamps_ms(res, start),
             }
         )
     return assemble_result(key, segs)
@@ -325,8 +328,9 @@ def transcribe_local(
 def get_status() -> dict:
     """触发引擎加载（/ready 同一入口）；失败如实返回 available=False，不抛。"""
     try:
-        _get_engine()
-        available = True
+        engine = _get_engine()
+        # 引擎子进程崩溃后引擎对象仍在，但已不可用
+        available = not bool(getattr(engine, "errored", False))
     except EngineError:
         available = False
     return {

@@ -160,8 +160,8 @@ def test_transcribe_pipeline_offsets_and_params(monkeypatch):
     wav = _wav(90)
     fake = _FakeEngine(
         [
-            {"text": "你好", "timestamp": [[0, 1000]]},
-            {"text": "世界", "timestamp": [[0, 500]]},
+            {"text": "你好", "timestamps": [{"start_time": 0.0, "end_time": 1.0}]},
+            {"text": "世界", "timestamps": [{"start_time": 0.0, "end_time": 0.5}]},
         ]
     )
     monkeypatch.setattr(nano_runtime, "_load_waveform", lambda p: wav)
@@ -184,7 +184,7 @@ def test_transcribe_pipeline_offsets_and_params(monkeypatch):
 
 def test_short_audio_single_segment_passthrough(monkeypatch):
     wav = _wav(5)
-    fake = _FakeEngine([{"text": "短音频", "timestamp": [[0, 100]]}])
+    fake = _FakeEngine([{"text": "短音频", "timestamps": [{"start_time": 0.0, "end_time": 0.1}]}])
 
     def _no_vad(w):
         raise AssertionError("短音频不应触发 VAD 切段")
@@ -251,7 +251,7 @@ def test_concurrent_requests_independent(monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
 
     wav = _wav(5)
-    fake = _FakeEngine([{"text": "一致", "timestamp": [[0, 100]]}])
+    fake = _FakeEngine([{"text": "一致", "timestamps": [{"start_time": 0.0, "end_time": 0.1}]}])
     monkeypatch.setattr(nano_runtime, "_load_waveform", lambda p: wav)
     monkeypatch.setattr(nano_runtime, "_get_engine", lambda: fake)
     with ThreadPoolExecutor(max_workers=2) as ex:
@@ -260,31 +260,86 @@ def test_concurrent_requests_independent(monkeypatch):
     assert outs[0] == outs[1] and outs[0]["text"] == "一致"
 
 
-def test_concurrent_generate_serialized(monkeypatch):
-    """vLLM 离线 LLM.generate 非线程安全（共享请求队列）：并发进入会串任务输出。"""
+def test_engine_calls_run_concurrently(monkeypatch):
+    """每个请求带独立编号、各取各的结果，因此多个 worker 线程可以同时进入引擎。"""
     import threading
-    import time
     from concurrent.futures import ThreadPoolExecutor
 
+    barrier = threading.Barrier(2, timeout=2)
+
     class _OverlapEngine:
-        def __init__(self):
-            self._guard = threading.Lock()
-            self.active = 0
-            self.max_active = 0
-
         def generate(self, wavs, **kwargs):
-            with self._guard:
-                self.active += 1
-                self.max_active = max(self.max_active, self.active)
-            time.sleep(0.05)
-            with self._guard:
-                self.active -= 1
-            return [{"text": "x"} for _ in wavs]
+            barrier.wait()  # 若被串行化，另一线程进不来，这里超时抛 BrokenBarrierError
+            return [{"text": "x", "timestamps": []} for _ in wavs]
 
-    wav = _wav(5)
-    fake = _OverlapEngine()
-    monkeypatch.setattr(nano_runtime, "_load_waveform", lambda p: wav)
-    monkeypatch.setattr(nano_runtime, "_get_engine", lambda: fake)
-    with ThreadPoolExecutor(max_workers=4) as ex:
-        list(ex.map(lambda _: nano_runtime.transcribe_local("/tmp/c.wav"), range(4)))
-    assert fake.max_active == 1  # 同一时刻只允许一个 generate 在引擎内
+    monkeypatch.setattr(nano_runtime, "_load_waveform", lambda p: _wav(5))
+    monkeypatch.setattr(nano_runtime, "_get_engine", lambda: _OverlapEngine())
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        outs = list(ex.map(lambda _: nano_runtime.transcribe_local("/tmp/c.wav"), range(2)))
+    assert [o["text"] for o in outs] == ["x", "x"]
+
+
+def test_no_generate_lock_attribute():
+    assert not hasattr(nano_runtime, "_generate_lock")
+
+
+def test_build_engine_uses_async_engine(monkeypatch):
+    from app.services import nano_engine
+
+    captured = {}
+
+    def _fake_build(**kwargs):
+        captured.update(kwargs)
+        return object()
+
+    monkeypatch.setattr(nano_engine, "build_nano_engine", _fake_build)
+    monkeypatch.setattr(nano_runtime, "_engine", None)
+    nano_runtime._build_engine()
+    assert captured == {
+        "model_dir": nano_runtime._local_model_dir(settings.NANO_MODEL),
+        "device": settings.NANO_DEVICE,
+        "gpu_memory_utilization": settings.GPU_MEMORY_UTILIZATION,
+        "tensor_parallel_size": settings.TENSOR_PARALLEL_SIZE,
+        "max_model_len": settings.MAX_MODEL_LEN,
+    }
+
+
+def test_engine_timeout_raises_engine_error(monkeypatch):
+    class _SlowEngine:
+        def generate(self, wavs, **kwargs):
+            raise TimeoutError("超时")
+
+    monkeypatch.setattr(nano_runtime, "_load_waveform", lambda p: _wav(5))
+    monkeypatch.setattr(nano_runtime, "_get_engine", lambda: _SlowEngine())
+    with pytest.raises(EngineError) as excinfo:
+        nano_runtime.transcribe_local("/tmp/slow.wav")
+    assert str(excinfo.value) == "推理超时"  # 可重试错误，信息不带底层细节
+
+
+def test_status_timestamp_available_reflects_engine(monkeypatch):
+    monkeypatch.setattr(nano_runtime, "_timestamp_available", True)
+
+    class _NoCtc:
+        ctc_decoder = None
+
+    class _WithCtc:
+        ctc_decoder = object()
+        ctc_tokenizer = object()
+
+    monkeypatch.setattr(nano_runtime, "_build_engine", lambda: _NoCtc())
+    monkeypatch.setattr(nano_runtime, "_engine", None)
+    nano_runtime._get_engine()
+    assert nano_runtime.get_status()["timestamp_available"] is False  # 缺少对齐部件
+
+    monkeypatch.setattr(nano_runtime, "_build_engine", lambda: _WithCtc())
+    monkeypatch.setattr(nano_runtime, "_engine", None)
+    nano_runtime._get_engine()
+    assert nano_runtime.get_status()["timestamp_available"] is True
+
+
+def test_status_unavailable_when_engine_dead(monkeypatch):
+    class _Dead:
+        errored = True
+
+    monkeypatch.setattr(nano_runtime, "_get_engine", lambda: _Dead())
+    assert nano_runtime.get_status()["available"] is False

@@ -130,3 +130,21 @@ def test_call_sync_runs_on_loop_thread_and_propagates_errors():
     assert loop.call_sync(lambda: threading.get_ident()) != threading.get_ident()
     with pytest.raises(RuntimeError):
         loop.call_sync(raiser)
+
+
+def test_module_import_is_light():
+    """没有安装 vLLM / funasr / torch 的开发机也必须能导入本模块。"""
+    import sys
+
+    import app.services.nano_engine  # noqa: F401
+
+    assert "vllm" not in sys.modules and "funasr" not in sys.modules and "torch" not in sys.modules
+
+
+def test_funasr_internals_present():
+    """引擎子类依赖的 funasr 内部名称（设计 §5）；升级 funasr 后此用例应先失败。"""
+    iv = pytest.importorskip("funasr.models.fun_asr_nano.inference_vllm")
+    assert callable(iv.prepare_vllm_model_dir) and callable(iv._resolve_vllm_dtype)
+    assert isinstance(iv.dtype_map, dict)
+    assert callable(iv.FunASRNanoVLLM._load_audio_components)
+    assert callable(iv.FunASRNanoVLLM._load_embedding_layer)

@@ -126,3 +126,55 @@ class AsyncEngineAdapter:
         except Exception:
             # 中止失败不能掩盖超时本身
             logger.warning("中止引擎请求失败: %s", request_ids, exc_info=True)
+
+
+def build_nano_engine(
+    model_dir: str,
+    device: str,
+    gpu_memory_utilization: float,
+    tensor_parallel_size: int,
+    max_model_len: int,
+    *,
+    dtype: str = "bf16",
+):
+    """创建 Nano 引擎：音频编码沿用 funasr，LLM 解码改走 vLLM 在线引擎（AsyncLLM）。
+
+    子类只替换构造过程，generate() 仍是 funasr 的实现；
+    它通过 self.vllm_engine.generate 调用上面的转接头，于是各请求带独立编号、可并发进入。
+    """
+    import torch
+    from funasr.models.fun_asr_nano import inference_vllm as iv
+    from vllm.engine.arg_utils import AsyncEngineArgs
+    from vllm.v1.engine.async_llm import AsyncLLM
+
+    class NanoAsyncEngine(iv.FunASRNanoVLLM):
+        def __init__(self):
+            # 与父类构造函数的前几步一致：精度处理、模型目录、音频部件
+            self.device = device
+            self.dtype = dtype
+            self.torch_dtype = iv.dtype_map.get(dtype, torch.bfloat16)
+            self.model_dir = model_dir
+            vllm_model_dir = iv.prepare_vllm_model_dir(model_dir)
+            self._load_audio_components(model_dir)
+
+            args = AsyncEngineArgs(
+                enable_prompt_embeds=True,
+                model=vllm_model_dir,
+                tensor_parallel_size=tensor_parallel_size,
+                gpu_memory_utilization=gpu_memory_utilization,
+                max_model_len=max_model_len,
+                dtype=iv._resolve_vllm_dtype(dtype),
+                trust_remote_code=True,
+            )
+            # 引擎只能在自己的事件循环线程里创建
+            self._async_engine = get_loop().call_sync(lambda: AsyncLLM.from_engine_args(args))
+            self.tokenizer = self._async_engine.tokenizer
+            self._load_embedding_layer(model_dir)
+            self.vllm_engine = AsyncEngineAdapter(self._async_engine, get_loop(), engine_timeout_sec)
+
+        @property
+        def errored(self) -> bool:
+            """引擎子进程崩溃后为 True，之后调用都会失败，需要重启实例。"""
+            return bool(self._async_engine.errored)
+
+    return NanoAsyncEngine()
