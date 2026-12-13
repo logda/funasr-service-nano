@@ -45,7 +45,7 @@ def main() -> int:
     if not args.extract_only:
         from app.services.nano_runtime import transcribe_local
 
-        wav = model_dir / "example" / "asr_example.wav"
+        wav = model_dir / "example" / "zh.mp3"
         if not wav.exists():
             print(f"[warn] 示例音频不存在，跳过推理预热: {wav}", flush=True)
             return 0
