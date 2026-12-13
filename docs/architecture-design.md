@@ -3,7 +3,7 @@
 > 版本：v2.0（2026-11）——Redis-only 任务层重写版
 > 上游服务：`asr-service-align`（SeACo-Paraformer，下称"老服务"）
 > 模型：FunAudioLLM/Fun-ASR-Nano-2512（0.8B，SenseVoice 编码器 + Qwen3-0.6B LLM 解码）
-> 推理路径：FunASR AutoModelVLLM 拆分引擎（路径 A）
+> 推理路径：FunASR 拆分引擎（路径 A）；引擎为本服务的 `NanoAsyncEngine`（继承 funasr 的 `FunASRNanoVLLM`，LLM 解码走 vLLM 在线用法 `AsyncLLM`）
 > 配套文档：[api-design.md](./api-design.md)（接口契约，待按 v2.0 同步增补）
 
 **v2.0 相对 v1.0 的决策变更**（需求升级：生产级、同机多实例、并发 >1）：
@@ -121,13 +121,15 @@
   `gpu_memory_utilization` 被迫对半砍，batch 容量反而下降（v1.0 §7.3 结论保留）。
   单卡提并发走实例内多 worker 线程：任务 A 在 GPU 解码时任务 B 在下载/VAD（CPU），
   vLLM 连续批处理自然合并两任务的段。
+  注意：vLLM 离线用法 `LLM.generate()` 非线程安全，不能被多个线程同时调用，
+  因此 LLM 解码必须走在线用法 `AsyncLLM`（每个请求带独立编号）。
 - **Redis 是唯一事实源**：任务状态、结果、队列、租约全在 Redis；
   实例本地无持久状态，实例可随时增删。文件生命周期分两类：`file_url` 下载文件
   落盘在领取它的实例、用完即删；`file` 直传文件由接口落盘、随任务登记，须放在
   **多实例共享卷**（任务可被任意实例领取），仅在任务终态后删除（重试复用，见 §4.6）。
 - **VAD 在 CPU**：与官方流式服务实践一致，避免与 GPU 推理抢资源；
   FSMN-VAD 模型可从老服务模型目录直接复制。
-- **AutoModelVLLM.generate() 不跑 VAD**：切段必须由 runtime 层显式完成，
+- **NanoAsyncEngine.generate() 不跑 VAD**：切段必须由 runtime 层显式完成，
   借鉴官方 `serve_vllm.py` 的 `process_audio()` 管线。
 
 ---
@@ -211,7 +213,7 @@ def get_status() -> dict:
    5s→2000ms … 60s→200ms），单段上限 60s（超长段按静音兜底硬切）。
    产出 `[(start_ms, end_ms, waveform), ...]`。
    短音频（≤60s 且 VAD 单段）直通，不付切段开销。
-3. **批量推理**：`AutoModelVLLM.generate(段波形列表, ...)`，解码参数守死：
+3. **批量推理**：`NanoAsyncEngine.generate(段波形列表, ...)`（调用时限为 `max(120, 段数 × ENGINE_TIMEOUT_PER_SEGMENT_SEC)` 秒），解码参数守死：
 
    ```python
    common = dict(
@@ -247,10 +249,10 @@ def get_status() -> dict:
 - 模块级单例懒加载，首个 worker 线程调用时初始化；`/ready` 触发同一入口。
   冷启动含模型加载 + KV cache 分配 + CUDA Graph 预热，
   Docker HEALTHCHECK `start-period` 放宽（见 §7）。
-- `AutoModelVLLM(model=本地目录, gpu_memory_utilization=0.8, tensor_parallel_size=1)`；
+- `NanoAsyncEngine(model_dir=本地目录, gpu_memory_utilization=0.8, tensor_parallel_size=1)`；
   首次运行自动 `prepare_vllm_model_dir()` 抽取 LLM 权重到 `Qwen3-0.6B-vllm/`，
   **离线交付在构建/预热阶段完成该抽取**。
-- **多 worker 线程并发调用 `generate()`**：vLLM 引擎内部调度连续批处理；
+- **多 worker 线程并发调用 `generate()`**：LLM 解码走 vLLM 在线引擎 `AsyncLLM`，每个请求带独立编号、结果按编号返回，引擎内部调度连续批处理；
   runtime 层保证每次请求独立 VAD 分段与 results，无请求级共享可变状态。
   引擎初始化用锁保护（双检锁），避免并发首请求重复加载。
 - 加载失败置 `_available=False`，`/ready` 如实反映，任务走重试/失败路径。
@@ -482,17 +484,17 @@ class Settings(BaseSettings):
 
 **独立环境，绝不复用/升级老服务锁文件。** 官方验证起点：
 
-| 组件         | 版本/来源                                                     | 说明                                                                                                      |
-| ------------ | ------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
-| Python       | 3.12                                                          | 官方拆分引擎验证环境（老服务是 3.10，不沿用）                                                             |
-| vllm         | ==0.19.1                                                      | 声明 torch==2.10.0 / torchaudio==2.10.0 / torchvision==0.25.0；GPU wheel 按目标机驱动核对 CUDA 构建       |
-| FunASR       | 源码 commit `e42443f55971d0c804dcf2973fdd2e6e09bd5611`        | `pip install -e .` 或打包 wheel 进离线清单                                                                |
-| 附加         | safetensors, tiktoken, websockets, regex                      | 官方拆分引擎安装清单                                                                                      |
-| 服务框架     | fastapi / uvicorn / pydantic v2 / requests / python-multipart | 版本随新锁文件解析                                                                                        |
-| 任务层       | **redis>=5（redis-py，含 asyncio 与 Lua 支持）**              | 替代 sqlalchemy[asyncio] + aiosqlite；**服务端兼容基线 Redis 5.0.0 standalone**，RESP2，命令白名单见 §4.5 |
-| Redis 服务端 | **5.0.0（standalone）**                                       | 内网既有版本形态；自建容器用 redis:5.0 镜像，AOF everysec                                                 |
-| 测试         | fakeredis                                                     | 单测内存模拟 Redis（含 Streams/Lua），CI 无外部依赖                                                       |
-| 可观测       | prometheus-client                                             | /metrics：队列深度/任务时延/重试率（M4）                                                                  |
+| 组件         | 版本/来源                                                     | 说明                                                                                                                  |
+| ------------ | ------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------             |
+| Python       | 3.12                                                          | 官方拆分引擎验证环境（老服务是 3.10，不沿用）                                                                         |
+| vllm         | ==0.13.0                                                      | FunASR 要求 numpy<2，vllm 0.14+ 要求 numpy>=2，故固定 0.13.0；实际 torch==2.9.0；GPU wheel 按目标机驱动核对 CUDA 构建 |
+| FunASR       | 源码 commit `e42443f55971d0c804dcf2973fdd2e6e09bd5611`        | `pip install -e .` 或打包 wheel 进离线清单                                                                            |
+| 附加         | safetensors, tiktoken, websockets, regex                      | 官方拆分引擎安装清单                                                                                                  |
+| 服务框架     | fastapi / uvicorn / pydantic v2 / requests / python-multipart | 版本随新锁文件解析                                                                                                    |
+| 任务层       | **redis>=5（redis-py，含 asyncio 与 Lua 支持）**              | 替代 sqlalchemy[asyncio] + aiosqlite；**服务端兼容基线 Redis 5.0.0 standalone**，RESP2，命令白名单见 §4.5             |
+| Redis 服务端 | **5.0.0（standalone）**                                       | 内网既有版本形态；自建容器用 redis:5.0 镜像，AOF everysec                                                             |
+| 测试         | fakeredis                                                     | 单测内存模拟 Redis（含 Streams/Lua），CI 无外部依赖                                                                   |
+| 可观测       | prometheus-client                                             | /metrics：队列深度/任务时延/重试率（M4）                                                                              |
 
 锁定流程沿用老服务 `make lock`（uv + 阿里 PyPI 镜像）：
 `pyproject.toml` 声明 → `uv.lock` 冻结 → `pip freeze` 存档 `environment.txt`
@@ -546,7 +548,7 @@ services:
 
 基于老服务模板改造：
 
-- 基础镜像 `python:3.12-slim-bookworm`（vLLM 0.19.1 manylinux 轮子要求较新 glibc）；
+- 基础镜像 `python:3.12-slim-bookworm`（vLLM 0.13.0 manylinux 轮子要求较新 glibc）；
 - CUDA runtime 依赖以 vLLM wheel 实际要求为准，优先 pip wheel 自带 CUDA 库；
 - ffmpeg 保留（音频格式兜底）；
 - `uv sync --frozen --no-dev`；FunASR 源码 commit 打包 wheel 与其它离线 wheel 一并安装；
@@ -673,7 +675,7 @@ services:
 | 阶段          | 内容                                                                                                   | 出口条件                                           |
 | ------------- | ------------------------------------------------------------------------------------------------------ | -------------------------------------------------- |
 | M1 骨架       | 复制老服务 → 删 db/ORM/Paraformer 专属模块 → task_store + worker 重写（fakeredis 单测）→ 配置/端口改名 | CI/开发机单测绿（runtime mock + fakeredis）        |
-| M2 引擎接入   | 独立环境锁定（vllm 0.19.1 + FunASR commit）→ nano_runtime 五阶段 → GPU 冒烟                            | 目标机单文件全链路出 text+segments                 |
+| M2 引擎接入   | 独立环境锁定（vllm 0.13.0 + FunASR commit）→ nano_runtime 五阶段 → GPU 冒烟                            | 目标机单文件全链路出 text+segments                 |
 | M3 契约与容错 | 时间戳偏移/降级、热词列表、language 映射、重试分类、续租/回收、429/TTL、/live /ready                   | 开发机多实例任务层验收 + 目标机回归对照/稳定性通过 |
 | M4 交付       | Dockerfile.gpu + compose（redis+实例×N+nginx）+ 离线 wheels/镜像 + 模型预热 + /metrics + 部署文档      | 内网离线一键起服务，ready 绿；单卡并发压测定值     |
 
@@ -681,8 +683,8 @@ services:
 
 ## 附录 A：参考实现入口（官方源码）
 
-- 拆分引擎 SDK：`funasr/auto/auto_model_vllm.py` → `AutoModelVLLM`
-- 直接引擎：`funasr/models/fun_asr_nano/inference_vllm.py` → `FunASRNanoVLLM`
+- 拆分引擎 SDK：`funasr/auto/auto_model_vllm.py` → `AutoModelVLLM`（本服务不使用）
+- 直接引擎：`funasr/models/fun_asr_nano/inference_vllm.py` → `FunASRNanoVLLM`（本服务的 `NanoAsyncEngine` 继承它，只替换构造过程）
 - 离线服务管线（VAD+时间戳+SPK 参考）：`examples/industrial_data_pretraining/fun_asr_nano/serve_vllm.py` → `process_audio()`
 - 动态 VAD 策略：`docs/vllm_guide_zh.md` §7（DEFAULT_SILENCE_SCHEDULE）
 - 生产 API 稳定性清单：`docs/vllm_guide_zh.md` §4
