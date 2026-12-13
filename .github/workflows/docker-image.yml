@@ -12,9 +12,9 @@ permissions:
   contents: read
   packages: write
 
-# GitHub 侧使用的 PyPI 源，与 CNB（.cnb.yml）、本地开发各自独立，互不影响。
+# GitHub 侧使用的 PyPI 源：构建机在海外，用官方源；与 CNB（.cnb.yml）、本地开发各自独立，互不影响。
 env:
-  PYPI_INDEX_URL: https://mirrors.aliyun.com/pypi/simple
+  PYPI_INDEX_URL: https://pypi.org/simple
 
 jobs:
   test:

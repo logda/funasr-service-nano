@@ -161,7 +161,9 @@ def test_graceful_stop_no_stuck_processing(real_redis, monkeypatch):
 
     def _maybe_stuck(p, hotword=None, language=None):
         if stuck_path.get("path") == p:
-            release.wait(10)
+            # 一直卡到用例结束（finally 里 release.set()）：不给“等一会儿自己做完”留出口，
+            # 否则在回收来得慢的机器上（如 CI）任务会由本 worker 以 retry_count=0 完成，断言随机器快慢而变。
+            release.wait()
         return _NANO
 
     _mock_io(monkeypatch, record, transcribe=_maybe_stuck)
@@ -196,7 +198,8 @@ def test_graceful_stop_no_stuck_processing(real_redis, monkeypatch):
     pool_b = asr_worker.WorkerPool("inst-b", client=real_redis)
     pool_b.start()
     try:
-        _wait_statuses(real_redis, [t2], "completed", timeout=15)
+        # 慢机器上回收可能要等好几轮领取超时，上限放宽到 30s；完成即返回，不拖慢快机器
+        _wait_statuses(real_redis, [t2], "completed", timeout=30)
         assert int(task_store.get(real_redis, t2)["retry_count"]) >= 1
     finally:
         release.set()
