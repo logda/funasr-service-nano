@@ -11,12 +11,17 @@ import os
 import threading
 from typing import Any, Callable, TypeVar
 
+from app.core.config import settings
+
 logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
 
 # 转接头的等待时间比调用时限多出的秒数，作为第二道保险
 LOOP_WAIT_GRACE_SEC = 30
+
+# 一次引擎调用的最短时限（秒）
+ENGINE_TIMEOUT_MIN_SEC = 120
 
 _loop = None
 _loop_lock = threading.Lock()
@@ -68,6 +73,12 @@ def get_loop() -> LoopThread:
             if _loop is None:
                 _loop = LoopThread()
     return _loop
+
+
+def engine_timeout_sec(n_segments: int) -> float:
+    """一次引擎调用允许等待的秒数：不低于下限，并按段数累加。"""
+    per_segment = settings.ENGINE_TIMEOUT_PER_SEGMENT_SEC
+    return float(max(ENGINE_TIMEOUT_MIN_SEC, n_segments * per_segment))
 
 
 class AsyncEngineAdapter:

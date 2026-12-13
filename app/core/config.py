@@ -42,9 +42,14 @@ class Settings(BaseSettings):
     MAX_NEW_TOKENS_CAP: int = 512
     MAX_SEGMENT_SEC: int = 60
     TIMESTAMP_ENABLED: bool = True
+    # 每段音频允许等待引擎的秒数：一次调用的时限 = max(120, 段数 × 该值)
+    # 默认值远大于单段正常耗时，留有余量，应在生产机观察后调整
+    ENGINE_TIMEOUT_PER_SEGMENT_SEC: int = 60
 
     # ===== 任务/热词/下载 =====
-    MAX_CONCURRENT_TASKS: int = 2  # 每实例 worker 线程数；单卡建议 2~4 压测定
+    # 每实例 worker 线程数；单卡建议 2~4 压测定
+    # 不建议设得很大：同时进行的音频编码数量等于该值
+    MAX_CONCURRENT_TASKS: int = 2
     MAX_RETRIES: int = 2
     HOTWORD_ENABLED: bool = True
     DEFAULT_HOTWORDS: str = ""

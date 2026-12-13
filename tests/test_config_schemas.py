@@ -21,6 +21,7 @@ def test_settings_engine_defaults():
     assert s.GPU_MEMORY_UTILIZATION == 0.8 and s.TENSOR_PARALLEL_SIZE == 1
     assert s.MAX_MODEL_LEN == 4096 and s.MAX_NEW_TOKENS_CAP == 512
     assert s.MAX_SEGMENT_SEC == 60 and s.TIMESTAMP_ENABLED is True
+    assert s.ENGINE_TIMEOUT_PER_SEGMENT_SEC == 60
     assert s.MAX_RETRIES == 2 and s.DRAIN_TIMEOUT_SEC == 120
     assert s.REAP_INTERVAL_SEC == 30 and s.DOWNLOAD_TIMEOUT_SEC == 30
 

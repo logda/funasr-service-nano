@@ -123,6 +123,22 @@ def assemble_result(key: str, segments: list[dict]) -> dict:
     }
 
 
+def word_timestamps_ms(res: dict, offset_ms: int) -> list[list[int]]:
+    """把 funasr 返回的字级时间戳（秒）转成毫秒对，并加上该段在整段音频中的起始位置。
+
+    开关关闭、结果里没有时间戳、或任一条缺少时间/时间不是数字时，整段降级为 []，不伪造字级。
+    """
+    if not settings.TIMESTAMP_ENABLED:
+        return []
+    pairs: list[list[int]] = []
+    try:
+        for ts in res.get("timestamps") or []:
+            pairs.append([round(float(ts["start_time"]) * 1000), round(float(ts["end_time"]) * 1000)])
+    except (KeyError, TypeError, ValueError):
+        return []
+    return offset_timestamps(pairs, offset_ms)
+
+
 # ===== 引擎管线（架构 §4.1/§4.2）：模块级单例懒加载，funasr/torch 全部函数内 import =====
 
 _engine = None

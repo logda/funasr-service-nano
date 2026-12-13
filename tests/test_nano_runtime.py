@@ -60,6 +60,52 @@ def test_offset_timestamps():
     assert offset_timestamps([], 60000) == []
 
 
+def test_engine_timeout_sec():
+    from app.services.nano_engine import engine_timeout_sec
+
+    assert engine_timeout_sec(1) == 120.0  # 低于下限取下限
+    assert engine_timeout_sec(5) == 300.0  # 超过下限后按段数累加
+    assert engine_timeout_sec(60) == 3600.0  # 默认每段 60 秒
+
+
+def test_engine_timeout_sec_follows_setting(monkeypatch):
+    from app.services.nano_engine import engine_timeout_sec
+
+    monkeypatch.setattr(settings, "ENGINE_TIMEOUT_PER_SEGMENT_SEC", 10)
+    assert engine_timeout_sec(5) == 120.0
+    assert engine_timeout_sec(20) == 200.0
+
+
+def test_word_timestamps_ms():
+    from app.services.nano_runtime import word_timestamps_ms
+
+    res = {
+        "timestamps": [
+            {"token": "开", "start_time": 0.78, "end_time": 0.84, "score": 0.97},
+            {"token": "饭", "start_time": 1.0, "end_time": 1.235},
+        ]
+    }
+    assert word_timestamps_ms(res, 60000) == [[60780, 60840], [61000, 61235]]
+
+
+def test_word_timestamps_ms_degrades_to_empty():
+    from app.services.nano_runtime import word_timestamps_ms
+
+    assert word_timestamps_ms({}, 0) == []
+    assert word_timestamps_ms({"timestamps": None}, 0) == []
+    assert word_timestamps_ms({"timestamps": [{"token": "开"}]}, 0) == []
+    assert word_timestamps_ms({"timestamps": [{"start_time": "x", "end_time": 1}]}, 0) == []
+
+
+def test_word_timestamps_ms_disabled(monkeypatch):
+    from app.services.nano_runtime import word_timestamps_ms
+
+    res = {"timestamps": [{"start_time": 0.0, "end_time": 1.0}]}
+    assert word_timestamps_ms(res, 0) == [[0, 1000]]
+    monkeypatch.setattr(settings, "TIMESTAMP_ENABLED", False)
+    assert word_timestamps_ms(res, 0) == []
+
+
 def test_assemble_result_shape():
     segs = [
         {"text": "你好", "start": 0, "end": 2000, "timestamp": [[0, 500], [500, 2000]]},
