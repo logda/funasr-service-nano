@@ -11,18 +11,26 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /app
 
+# 本镜像使用的 PyPI 源，由各构建环境在各自的流水线里传入（GitHub 见 docker-image.yml，
+# CNB 见 .cnb.yml），三者互不影响；不传时用阿里云。
+ARG UV_INDEX_URL=https://mirrors.aliyun.com/pypi/simple
+
 RUN printf 'deb http://mirrors.aliyun.com/debian bookworm main\n' > /etc/apt/sources.list \
  && apt-get update \
  && apt-get install -y --no-install-recommends \
         ffmpeg curl git \
     && rm -rf /var/lib/apt/lists/*
 
-# uv 走阿里 PyPI 镜像安装；服务层依赖严格按 uv.lock（--frozen，不装 dev 组）
-RUN pip install --no-cache-dir -i https://mirrors.aliyun.com/pypi/simple uv==0.8.2
+# 服务层依赖的版本与哈希严格取自 uv.lock，不装 dev 组。
+# 注意不能用 uv sync --frozen：uv.lock 会固化“生成它的那台机器”的下载地址，换一台机器就可能 403。
+# 这里改为先导出“版本 + 哈希”清单（不含地址），再从 UV_INDEX_URL 安装，源与锁文件解耦。
+RUN pip install --no-cache-dir -i ${UV_INDEX_URL} uv==0.8.2
 
 COPY pyproject.toml uv.lock ./
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen --no-dev --python /usr/local/bin/python3
+    uv export --frozen --no-dev --no-emit-project -o /tmp/req.lock.txt \
+    && uv venv /app/.venv --python /usr/local/bin/python3 \
+    && uv pip install --python /app/.venv/bin/python --index-url ${UV_INDEX_URL} -r /tmp/req.lock.txt
 
 # GPU 引擎依赖：必须装进服务 venv（CMD 走 /app/.venv/bin/uvicorn，裸 pip 会装进系统 Python）。
 # 优先离线轮子（wheels/download.sh 联网机预下载）；无轮子回退在线。
@@ -33,7 +41,7 @@ RUN if ls wheels/*.whl >/dev/null 2>&1; then \
       grep -v 'git+' requirements-gpu.txt > /tmp/req-offline.txt \
       && uv pip install --python /app/.venv/bin/python --no-index --find-links wheels -r /tmp/req-offline.txt funasr; \
     else \
-      uv pip install --python /app/.venv/bin/python --index-url https://mirrors.aliyun.com/pypi/simple -r requirements-gpu.txt; \
+      uv pip install --python /app/.venv/bin/python --index-url ${UV_INDEX_URL} -r requirements-gpu.txt; \
     fi
 
 # 构建期冒烟闸门：GPU 依赖确在 venv（vllm 仅查存在性，无 GPU 构建机不做重量级 import）

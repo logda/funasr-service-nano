@@ -12,6 +12,10 @@ permissions:
   contents: read
   packages: write
 
+# GitHub 侧使用的 PyPI 源，与 CNB（.cnb.yml）、本地开发各自独立，互不影响。
+env:
+  PYPI_INDEX_URL: https://mirrors.aliyun.com/pypi/simple
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -23,10 +27,14 @@ jobs:
           python-version: "3.12"
 
       - name: Install locked dependencies
-        run: uv sync --frozen
+        # 与 Dockerfile.gpu 同一做法：依赖版本与哈希取自 uv.lock，下载地址取自本工作流的源。
+        run: |
+          uv export --frozen --no-emit-project -o requirements-ci.txt
+          uv venv --python 3.12
+          uv pip install --index-url "$PYPI_INDEX_URL" -r requirements-ci.txt
 
       - name: Run tests
-        run: uv run pytest -v
+        run: uv run --no-sync pytest -v
 
   build:
     needs: test
@@ -66,3 +74,5 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+          build-args: |
+            UV_INDEX_URL=${{ env.PYPI_INDEX_URL }}

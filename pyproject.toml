@@ -26,8 +26,10 @@ dev = [
     "fakeredis[lua]>=2.23",
 ]
 
-# 统一走阿里云 PyPI 镜像。uv.lock 会固化下载 URL，必须在项目里显式声明 index，
-# 否则 lock 会跟随开发机环境变量（如清华源），换机器/CI 时被 403。
+# uv.lock 默认固化的 PyPI 源。注意开发机的 UV_DEFAULT_INDEX 等环境变量优先级更高：
+# 在那台机器上重新生成 lock，下载地址会被改成环境变量指向的源（包版本与哈希不变）。
+# 这已不影响构建：Dockerfile.gpu 与 GitHub 的测试任务都是先从 uv.lock 导出“版本 + 哈希”
+# 清单（不含地址），再从各自传入的源安装（GitHub 见 docker-image.yml，CNB 见 .cnb.yml）。
 [[tool.uv.index]]
 url = "https://mirrors.aliyun.com/pypi/simple/"
 default = true

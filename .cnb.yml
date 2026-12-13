@@ -9,6 +9,7 @@
 #   实际地址：docker.cnb.cool/logyida/asr-service-nano
 # 拉取：docker login docker.cnb.cool -u cnb -p <访问令牌>
 #       docker pull docker.cnb.cool/logyida/asr-service-nano:latest
+# PyPI 源：CNB 构建用腾讯云（UV_INDEX_URL），与 GitHub、本地开发各自独立，互不影响。
 
 # 构建脚本锚点：IMAGE_TAGS 为空格分隔的 tag 列表，一次构建打多个 tag。
 # 注意：CNB 的 dind 是嵌套容器，docker-container driver 无权挂载 sysfs，
@@ -20,6 +21,7 @@
   docker buildx build \
     --platform linux/amd64 \
     -f Dockerfile.gpu \
+    --build-arg UV_INDEX_URL=https://mirrors.cloud.tencent.com/pypi/simple \
     ${TAG_ARGS} \
     --push .
   echo "pushed ${IMAGE}:{${IMAGE_TAGS// /,}}"
