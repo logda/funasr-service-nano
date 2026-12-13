@@ -82,6 +82,8 @@ class LocalFileMissing(DownloadError):
 
 def _check_ssrf(url: str) -> Optional[list]:
     """校验目标地址；返回 vetted 解析结果（白名单主机返回 None，不做解析）。"""
+    if settings.DOWNLOAD_ALLOW_ALL:
+        return None
     parsed = urlparse(url)
     host = parsed.hostname
     if not host:

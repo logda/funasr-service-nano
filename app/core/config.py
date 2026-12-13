@@ -53,6 +53,7 @@ class Settings(BaseSettings):
     DOWNLOAD_TIMEOUT_SEC: int = 30
     MAX_DOWNLOAD_MB: int = 2048
     DOWNLOAD_ALLOW_HOSTS: str = ""  # SSRF 白名单（逗号分隔），内网音源必填
+    DOWNLOAD_ALLOW_ALL: bool = False  # True 则跳过 SSRF 校验（仅限纯内网环境）
     MAX_UPLOAD_MB: int = 500  # submit 直传 file 的大小上限（接口层映射 413）
 
     LOG_LEVEL: str = "INFO"

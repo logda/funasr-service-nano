@@ -121,6 +121,17 @@ def test_ssrf_loopback_blocked_without_allowlist(http_srv, monkeypatch):
         download_file(f"{http_srv}/ok.wav", "t5")
 
 
+def test_allow_all_skips_ssrf_check(http_srv, monkeypatch):
+    monkeypatch.setattr(settings, "DOWNLOAD_ALLOW_HOSTS", "")
+    monkeypatch.setattr(settings, "DOWNLOAD_ALLOW_ALL", True)
+    # 无白名单的环回地址放行；重定向到私网也放行（校验已整体关闭）
+    path = download_file(f"{http_srv}/ok.wav", "t-allow-all")
+    with open(path, "rb") as f:
+        assert f.read() == AUDIO
+    with pytest.raises(DownloadConnectionError):  # 10.0.0.1 不可达，但不再抛 SSRFBlocked
+        download_file(f"{http_srv}/to-private", "t-allow-all-hop")
+
+
 def test_redirect_rechecked_each_hop(http_srv):
     # 白名单只放行 127.0.0.1；302 → 10.0.0.1（私网）必须被拦
     with pytest.raises(SSRFBlocked):

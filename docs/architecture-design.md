@@ -8,14 +8,14 @@
 
 **v2.0 相对 v1.0 的决策变更**（需求升级：生产级、同机多实例、并发 >1）：
 
-| 项 | v1.0 | v2.0 | 理由 |
-|---|---|---|---|
-| 任务存储 | SQLite（复用老服务） | **Redis Hash（唯一事实源）** | 同机多实例共享状态；历史任务丢失风险可容忍（已确认） |
-| 任务受领 | 单 worker 线程轮询 DB | **Redis Streams 消费者组**（领取/租约/回收原生语义） | 跨实例原子领取，崩溃任务自动转移 |
-| 并发模型 | MAX_CONCURRENT_TASKS=1 | 每实例多 worker 线程（默认 2）；多卡每卡一实例 | 单卡流水线重叠 + vLLM 连续批处理；多卡近线性扩展 |
-| ORM/迁移 | SQLAlchemy + aiosqlite | **删除**（无 schema、无迁移） | 轻量化，离线 wheels 清单变短 |
-| 探活 | /health 兼任懒加载触发 | /live 与 /ready 拆分，/health 保留兼容 | 防编排误杀冷启动实例 |
-| 结果保留 | 永久落库 | 终态任务 TTL（默认 7 天），过期 query 404 | 内存有界；契约语义变化，向下游声明 |
+| 项       | v1.0                   | v2.0                                                 | 理由                                                 |
+| -------- | ---------------------- | ---------------------------------------------------- | ---------------------------------------------------- |
+| 任务存储 | SQLite（复用老服务）   | **Redis Hash（唯一事实源）**                         | 同机多实例共享状态；历史任务丢失风险可容忍（已确认） |
+| 任务受领 | 单 worker 线程轮询 DB  | **Redis Streams 消费者组**（领取/租约/回收原生语义） | 跨实例原子领取，崩溃任务自动转移                     |
+| 并发模型 | MAX_CONCURRENT_TASKS=1 | 每实例多 worker 线程（默认 2）；多卡每卡一实例       | 单卡流水线重叠 + vLLM 连续批处理；多卡近线性扩展     |
+| ORM/迁移 | SQLAlchemy + aiosqlite | **删除**（无 schema、无迁移）                        | 轻量化，离线 wheels 清单变短                         |
+| 探活     | /health 兼任懒加载触发 | /live 与 /ready 拆分，/health 保留兼容               | 防编排误杀冷启动实例                                 |
+| 结果保留 | 永久落库               | 终态任务 TTL（默认 7 天），过期 query 404            | 内存有界；契约语义变化，向下游声明                   |
 
 ---
 
@@ -33,12 +33,12 @@
 
 ### 1.2 为什么选 AutoModelVLLM 拆分引擎而非原生 vllm serve（已定决策，不变）
 
-| 需求 | AutoModelVLLM（选用） | 原生 vllm serve（不选） |
-|---|---|---|
-| segments + 时间戳契约 | CTC forced alignment 现成 | 仅纯文本，需自建 |
-| 长音频 | 服务层动态 VAD（≤60s/段）现成 | 官方未做长音频验收 |
-| 热词 | `generate(hotwords=[...])` 原生支持 | OpenAI 接口无入口 |
-| 集成形态 | Python 库，进程内替换 runtime 层 | 跨进程 HTTP，需补管线 |
+| 需求                  | AutoModelVLLM（选用）               | 原生 vllm serve（不选） |
+| --------------------- | ----------------------------------- | ----------------------- |
+| segments + 时间戳契约 | CTC forced alignment 现成           | 仅纯文本，需自建        |
+| 长音频                | 服务层动态 VAD（≤60s/段）现成       | 官方未做长音频验收      |
+| 热词                  | `generate(hotwords=[...])` 原生支持 | OpenAI 接口无入口       |
+| 集成形态              | Python 库，进程内替换 runtime 层    | 跨进程 HTTP，需补管线   |
 
 多实例形态是"**每卡一进程**"，不是"引擎独立服务化"，路径 A 决策不受影响。
 
@@ -267,13 +267,13 @@ def get_status() -> dict:
 
 接口路径、submit 参数、TaskResult 结构不变。字段语义差异：
 
-| 字段 | 老服务 | nano 服务 | 处理 |
-|---|---|---|---|
-| `segments[].speaker` | "Speaker 1/2/..." | 无 diarization | `Optional[str]=None`，恒 null；需说话人业务路由老服务 |
-| `segments[].start/end` | 句级（punc 切句） | VAD 段级（≤60s，通常更长） | 语义不变粒度变粗，文档声明 |
-| 字级时间戳 | Paraformer 原生 | CTC 对齐；不可用降级段级 | API 层不暴露字级（与老服务一致），落结果 JSON 留存 |
-| `language` 回显 | 透传请求值 | 透传请求值（内部映射 zh→中文） | 不变 |
-| `duration` | Σ段时长 | Σ段时长 | 不变 |
+| 字段                   | 老服务            | nano 服务                      | 处理                                                  |
+| ---------------------- | ----------------- | ------------------------------ | ----------------------------------------------------- |
+| `segments[].speaker`   | "Speaker 1/2/..." | 无 diarization                 | `Optional[str]=None`，恒 null；需说话人业务路由老服务 |
+| `segments[].start/end` | 句级（punc 切句） | VAD 段级（≤60s，通常更长）     | 语义不变粒度变粗，文档声明                            |
+| 字级时间戳             | Paraformer 原生   | CTC 对齐；不可用降级段级       | API 层不暴露字级（与老服务一致），落结果 JSON 留存    |
+| `language` 回显        | 透传请求值        | 透传请求值（内部映射 zh→中文） | 不变                                                  |
+| `duration`             | Σ段时长           | Σ段时长                        | 不变                                                  |
 
 v2.0 新增契约语义（api-design.md 需同步）：
 
@@ -298,10 +298,10 @@ v2.0 新增契约语义（api-design.md 需同步）：
 
 **数据结构**：
 
-| Key | 类型 | 内容 |
-|---|---|---|
-| `task:{uuid}` | Hash | status / file_url / model / response_format / language / hotword / retry_count / max_retries / worker_id / file_path / result(JSON) / error / created_at / updated_at |
-| `asr:tasks` | Stream | 消息体 `task_id=<uuid>`；消费者组 `nano-workers`，消费者名 = INSTANCE_ID |
+| Key           | 类型   | 内容                                                                                                                                                                  |
+| ------------- | ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `task:{uuid}` | Hash   | status / file_url / model / response_format / language / hotword / retry_count / max_retries / worker_id / file_path / result(JSON) / error / created_at / updated_at |
+| `asr:tasks`   | Stream | 消息体 `task_id=<uuid>`；消费者组 `nano-workers`，消费者名 = INSTANCE_ID                                                                                              |
 
 `file_path` 语义：直传场景由 submit 在落盘后与任务在同一 Lua 脚本内写入（文件名即 `task_id`，
 杜绝"文件已写、任务未登记"的竞态），worker 领取后直接复用；`file_url` 场景提交时为空，
@@ -352,15 +352,15 @@ def get(task_id: str) -> dict | None:
 
 **Redis 5.0.0 兼容约束（命令白名单，standalone）**：
 
-| 用途 | 选用（5.0 可用） | 禁用（高版本才引入） |
-|---|---|---|
-| 领取 | `XREADGROUP ... BLOCK` | — |
-| 回收 | `XPENDING key group - + count` 扩展形式 + `XCLAIM`（含 `JUSTID` 续租） | `XAUTOCLAIM`（6.2） |
-| idle 过滤 | XPENDING 返回逐条 idle，**客户端过滤** | `XPENDING ... IDLE` 参数（6.2） |
-| 入队 | `XADD`（可选 `MAXLEN ~` 近似裁剪） | `XADD ... NOMKSTREAM`（6.2） |
-| 建组 | `XGROUP CREATE ... MKSTREAM`（幂等，BUSYGROUP 忽略） | — |
-| 原子 submit | `EVAL` Lua（XLEN + HSET + XADD 同脚本） | Functions（7.0） |
-| 长度控制 | reaper 顺带 `XTRIM MAXLEN ~`（XACK 不删除消息，5.0 即如此） | — |
+| 用途        | 选用（5.0 可用）                                                       | 禁用（高版本才引入）            |
+| ----------- | ---------------------------------------------------------------------- | ------------------------------- |
+| 领取        | `XREADGROUP ... BLOCK`                                                 | —                               |
+| 回收        | `XPENDING key group - + count` 扩展形式 + `XCLAIM`（含 `JUSTID` 续租） | `XAUTOCLAIM`（6.2）             |
+| idle 过滤   | XPENDING 返回逐条 idle，**客户端过滤**                                 | `XPENDING ... IDLE` 参数（6.2） |
+| 入队        | `XADD`（可选 `MAXLEN ~` 近似裁剪）                                     | `XADD ... NOMKSTREAM`（6.2）    |
+| 建组        | `XGROUP CREATE ... MKSTREAM`（幂等，BUSYGROUP 忽略）                   | —                               |
+| 原子 submit | `EVAL` Lua（XLEN + HSET + XADD 同脚本）                                | Functions（7.0）                |
+| 长度控制    | reaper 顺带 `XTRIM MAXLEN ~`（XACK 不删除消息，5.0 即如此）            | —                               |
 
 - 连接协议走 RESP2（redis-py 默认），不发 `HELLO 3`；不使用 keyspace 通知、
   ACL、多 DB 事务等 5.0 之外或 standalone 不适用的特性；
@@ -482,17 +482,17 @@ class Settings(BaseSettings):
 
 **独立环境，绝不复用/升级老服务锁文件。** 官方验证起点：
 
-| 组件 | 版本/来源 | 说明 |
-|---|---|---|
-| Python | 3.12 | 官方拆分引擎验证环境（老服务是 3.10，不沿用） |
-| vllm | ==0.19.1 | 声明 torch==2.10.0 / torchaudio==2.10.0 / torchvision==0.25.0；GPU wheel 按目标机驱动核对 CUDA 构建 |
-| FunASR | 源码 commit `e42443f55971d0c804dcf2973fdd2e6e09bd5611` | `pip install -e .` 或打包 wheel 进离线清单 |
-| 附加 | safetensors, tiktoken, websockets, regex | 官方拆分引擎安装清单 |
-| 服务框架 | fastapi / uvicorn / pydantic v2 / requests / python-multipart | 版本随新锁文件解析 |
-| 任务层 | **redis>=5（redis-py，含 asyncio 与 Lua 支持）** | 替代 sqlalchemy[asyncio] + aiosqlite；**服务端兼容基线 Redis 5.0.0 standalone**，RESP2，命令白名单见 §4.5 |
-| Redis 服务端 | **5.0.0（standalone）** | 内网既有版本形态；自建容器用 redis:5.0 镜像，AOF everysec |
-| 测试 | fakeredis | 单测内存模拟 Redis（含 Streams/Lua），CI 无外部依赖 |
-| 可观测 | prometheus-client | /metrics：队列深度/任务时延/重试率（M4） |
+| 组件         | 版本/来源                                                     | 说明                                                                                                      |
+| ------------ | ------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| Python       | 3.12                                                          | 官方拆分引擎验证环境（老服务是 3.10，不沿用）                                                             |
+| vllm         | ==0.19.1                                                      | 声明 torch==2.10.0 / torchaudio==2.10.0 / torchvision==0.25.0；GPU wheel 按目标机驱动核对 CUDA 构建       |
+| FunASR       | 源码 commit `e42443f55971d0c804dcf2973fdd2e6e09bd5611`        | `pip install -e .` 或打包 wheel 进离线清单                                                                |
+| 附加         | safetensors, tiktoken, websockets, regex                      | 官方拆分引擎安装清单                                                                                      |
+| 服务框架     | fastapi / uvicorn / pydantic v2 / requests / python-multipart | 版本随新锁文件解析                                                                                        |
+| 任务层       | **redis>=5（redis-py，含 asyncio 与 Lua 支持）**              | 替代 sqlalchemy[asyncio] + aiosqlite；**服务端兼容基线 Redis 5.0.0 standalone**，RESP2，命令白名单见 §4.5 |
+| Redis 服务端 | **5.0.0（standalone）**                                       | 内网既有版本形态；自建容器用 redis:5.0 镜像，AOF everysec                                                 |
+| 测试         | fakeredis                                                     | 单测内存模拟 Redis（含 Streams/Lua），CI 无外部依赖                                                       |
+| 可观测       | prometheus-client                                             | /metrics：队列深度/任务时延/重试率（M4）                                                                  |
 
 锁定流程沿用老服务 `make lock`（uv + 阿里 PyPI 镜像）：
 `pyproject.toml` 声明 → `uv.lock` 冻结 → `pip freeze` 存档 `environment.txt`
@@ -566,13 +566,13 @@ services:
 
 ### 7.4 与老服务并存
 
-| | 老服务 align | 新服务 nano |
-|---|---|---|
-| 端口 | 8001 | 8002 起（每实例 +1），可选 Nginx 统一入口 |
-| 状态存储 | asr_service.db（SQLite） | Redis db0（老服务不碰） |
-| 设备 | CPU 可跑 / GPU | GPU 必须 |
-| 场景路由 | 说话人分离、精确句级时间戳、CPU 部署 | 方言/口音/抗噪/垂直术语、高吞吐批量 |
-| compose | docker-compose.gpu.yml | 独立文件，可同机共存 |
+|          | 老服务 align                         | 新服务 nano                               |
+| -------- | ------------------------------------ | ----------------------------------------- |
+| 端口     | 8001                                 | 8002 起（每实例 +1），可选 Nginx 统一入口 |
+| 状态存储 | asr_service.db（SQLite）             | Redis db0（老服务不碰）                   |
+| 设备     | CPU 可跑 / GPU                       | GPU 必须                                  |
+| 场景路由 | 说话人分离、精确句级时间戳、CPU 部署 | 方言/口音/抗噪/垂直术语、高吞吐批量       |
+| compose  | docker-compose.gpu.yml               | 独立文件，可同机共存                      |
 
 老服务若同机占卡，nano 实例按 `CUDA_VISIBLE_DEVICES` 分卡；
 **不推荐**生产单卡混部两个引擎服务。
@@ -583,33 +583,33 @@ services:
 
 ### 8.1 引擎侧（v1.0 保留）
 
-| # | 风险 | 守护措施 |
-|---|---|---|
-| 1 | EmbedsPrompt + repetition_penalty≠1.0 → CUDA device-side assert | 解码参数 runtime 集中常量，API 层禁止透传覆盖 |
-| 2 | vLLM FP16 decoder 退化重复输出 | 依赖 FunASR 自动 BF16 decoder；不支持 BF16 的硬件 dtype=fp32 重新验收 |
-| 3 | prompt embeds dtype 不匹配 → 连续标点/乱码 | 走 FunASR 封装入口（内部已 `.float()`），不自行拼 EmbedsPrompt |
-| 4 | 同音频第二次请求开始重复 | 每次请求独立 VAD 分段与 results；多 worker 并发下无共享可变状态；官方最小复现脚本纳入测试 |
-| 5 | HF checkpoint CTC 权重缺失 → 时间戳静默禁用 | 锁定 ModelScope 来源；启动日志检查 CTC warning，/health 暴露 timestamp_available |
-| 6 | 长音频 OOM / 超 max_model_len | VAD 段 ≤60s 硬上限 + max_new_tokens 按段长封顶 + 下载大小上限 |
-| 7 | 冷启动慢导致编排误杀 | /live 与 /ready 拆分；HEALTHCHECK start-period 放宽；构建期预热 |
-| 8 | 社区转换 checkpoint 混入 | 只用官方 ModelScope 仓库；下载脚本校验目录布局 |
-| 9 | 热词超量稀释 prompt | 沿用清洗/截断框架，上限压测后调整 |
-| 10 | 段边界重复字 | 首版不做接缝修复；老服务重叠去重函数作可选后处理 |
+| #   | 风险                                                            | 守护措施                                                                                  |
+| --- | --------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| 1   | EmbedsPrompt + repetition_penalty≠1.0 → CUDA device-side assert | 解码参数 runtime 集中常量，API 层禁止透传覆盖                                             |
+| 2   | vLLM FP16 decoder 退化重复输出                                  | 依赖 FunASR 自动 BF16 decoder；不支持 BF16 的硬件 dtype=fp32 重新验收                     |
+| 3   | prompt embeds dtype 不匹配 → 连续标点/乱码                      | 走 FunASR 封装入口（内部已 `.float()`），不自行拼 EmbedsPrompt                            |
+| 4   | 同音频第二次请求开始重复                                        | 每次请求独立 VAD 分段与 results；多 worker 并发下无共享可变状态；官方最小复现脚本纳入测试 |
+| 5   | HF checkpoint CTC 权重缺失 → 时间戳静默禁用                     | 锁定 ModelScope 来源；启动日志检查 CTC warning，/health 暴露 timestamp_available          |
+| 6   | 长音频 OOM / 超 max_model_len                                   | VAD 段 ≤60s 硬上限 + max_new_tokens 按段长封顶 + 下载大小上限                             |
+| 7   | 冷启动慢导致编排误杀                                            | /live 与 /ready 拆分；HEALTHCHECK start-period 放宽；构建期预热                           |
+| 8   | 社区转换 checkpoint 混入                                        | 只用官方 ModelScope 仓库；下载脚本校验目录布局                                            |
+| 9   | 热词超量稀释 prompt                                             | 沿用清洗/截断框架，上限压测后调整                                                         |
+| 10  | 段边界重复字                                                    | 首版不做接缝修复；老服务重叠去重函数作可选后处理                                          |
 
 ### 8.2 任务层（v2.0 新增）
 
-| # | 风险 | 守护措施 |
-|---|---|---|
-| 11 | Redis 崩溃丢最后 1s 写入 | AOF everysec 强制开启（compose command 固化）；持久性承诺写入运维文档（§1.5） |
-| 12 | Redis 单点故障 → submit/query 全 503 | restart: always + AOF 自动恢复；/ready 含 Redis PING，故障期 Nginx 摘流；同机约束下不做哨兵 |
-| 13 | HSET/XADD 双写断裂 → 幽灵任务/卡死任务 | submit 与 retry 的写状态+入队均在同一 Lua 脚本内原子执行 |
-| 14 | 在途长任务被 reaper 误回收 → 重复执行 | worker 每 30s XCLAIM JUSTID 续租；CLAIM_IDLE_SEC=90 远大于续租周期 |
-| 15 | 毒任务在实例间无限转移 | 回收计入 retry_count，耗尽即 failed |
-| 16 | 终态任务 TTL 过期 → 下游查不到结果 | 契约显式声明保留期（api-design.md）；TTL 可配；终态才设 TTL，在途永不过期 |
-| 17 | 队列无限积压 | Lua 内 XLEN 检查，超 MAX_PENDING_TASKS 返回 429 |
-| 18 | 多实例同时首启竞争写 Qwen3-0.6B-vllm/ | 构建期/交付期预热固化，生产禁止首启抽取（§7.1） |
-| 19 | 下载 SSRF / 超大文件拖垮磁盘 | 私网黑名单 + 白名单放行 + 字节上限 + 重定向限制（§4.7） |
-| 20 | 误用 6.2+/7.0 命令（XAUTOCLAIM、XPENDING IDLE、NOMKSTREAM 等）→ 5.0 服务端报错 | §4.5 命令白名单；test_multi_instance 用真实 redis:5.0 容器验证（fakeredis 暴露不了） |
+| #   | 风险                                                                           | 守护措施                                                                                    |
+| --- | ------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------- |
+| 11  | Redis 崩溃丢最后 1s 写入                                                       | AOF everysec 强制开启（compose command 固化）；持久性承诺写入运维文档（§1.5）               |
+| 12  | Redis 单点故障 → submit/query 全 503                                           | restart: always + AOF 自动恢复；/ready 含 Redis PING，故障期 Nginx 摘流；同机约束下不做哨兵 |
+| 13  | HSET/XADD 双写断裂 → 幽灵任务/卡死任务                                         | submit 与 retry 的写状态+入队均在同一 Lua 脚本内原子执行                                    |
+| 14  | 在途长任务被 reaper 误回收 → 重复执行                                          | worker 每 30s XCLAIM JUSTID 续租；CLAIM_IDLE_SEC=90 远大于续租周期                          |
+| 15  | 毒任务在实例间无限转移                                                         | 回收计入 retry_count，耗尽即 failed                                                         |
+| 16  | 终态任务 TTL 过期 → 下游查不到结果                                             | 契约显式声明保留期（api-design.md）；TTL 可配；终态才设 TTL，在途永不过期                   |
+| 17  | 队列无限积压                                                                   | Lua 内 XLEN 检查，超 MAX_PENDING_TASKS 返回 429                                             |
+| 18  | 多实例同时首启竞争写 Qwen3-0.6B-vllm/                                          | 构建期/交付期预热固化，生产禁止首启抽取（§7.1）                                             |
+| 19  | 下载 SSRF / 超大文件拖垮磁盘                                                   | 私网黑名单 + 白名单放行 + 字节上限 + 重定向限制（§4.7）                                     |
+| 20  | 误用 6.2+/7.0 命令（XAUTOCLAIM、XPENDING IDLE、NOMKSTREAM 等）→ 5.0 服务端报错 | §4.5 命令白名单；test_multi_instance 用真实 redis:5.0 容器验证（fakeredis 暴露不了）        |
 
 ---
 
@@ -621,13 +621,13 @@ services:
 **任务层与契约测试全部在开发机日常可跑；GPU 测试是交付验收脚本，
 随仓库走、在目标机执行，开发机上自动 skip 不阻塞。**
 
-| 测试文件 | 依赖 | Mac 开发机 | CI（无 GPU） | GPU 目标机 |
-|---|---|---|---|---|
-| test_task_store.py | fakeredis | ✅ | ✅ | ✅ |
-| test_nano_runtime.py | mock 引擎 | ✅ | ✅ | ✅ |
-| test_smoke_api.py | TestClient + fakeredis | ✅ | ✅ | ✅ |
-| test_multi_instance.py | 真实 Redis 5.0 + mock runtime | ✅（docker 起 redis:5.0） | ✅（redis:5.0 service 容器） | ✅ |
-| test_smoke_fullchain.py | CUDA + vLLM + 真实模型 | ⏭️ 自动 skip | ⏭️ 自动 skip | ✅ `make test-gpu` |
+| 测试文件                | 依赖                          | Mac 开发机               | CI（无 GPU）                | GPU 目标机        |
+| ----------------------- | ----------------------------- | ------------------------ | --------------------------- | ----------------- |
+| test_task_store.py      | fakeredis                     | ✅                        | ✅                           | ✅                 |
+| test_nano_runtime.py    | mock 引擎                     | ✅                        | ✅                           | ✅                 |
+| test_smoke_api.py       | TestClient + fakeredis        | ✅                        | ✅                           | ✅                 |
+| test_multi_instance.py  | 真实 Redis 5.0 + mock runtime | ✅（docker 起 redis:5.0） | ✅（redis:5.0 service 容器） | ✅                 |
+| test_smoke_fullchain.py | CUDA + vLLM + 真实模型        | ⏭️ 自动 skip              | ⏭️ 自动 skip                 | ✅ `make test-gpu` |
 
 机制：
 
@@ -670,12 +670,12 @@ services:
 
 ## 10. 实施里程碑
 
-| 阶段 | 内容 | 出口条件 |
-|---|---|---|
-| M1 骨架 | 复制老服务 → 删 db/ORM/Paraformer 专属模块 → task_store + worker 重写（fakeredis 单测）→ 配置/端口改名 | CI/开发机单测绿（runtime mock + fakeredis） |
-| M2 引擎接入 | 独立环境锁定（vllm 0.19.1 + FunASR commit）→ nano_runtime 五阶段 → GPU 冒烟 | 目标机单文件全链路出 text+segments |
-| M3 契约与容错 | 时间戳偏移/降级、热词列表、language 映射、重试分类、续租/回收、429/TTL、/live /ready | 开发机多实例任务层验收 + 目标机回归对照/稳定性通过 |
-| M4 交付 | Dockerfile.gpu + compose（redis+实例×N+nginx）+ 离线 wheels/镜像 + 模型预热 + /metrics + 部署文档 | 内网离线一键起服务，ready 绿；单卡并发压测定值 |
+| 阶段          | 内容                                                                                                   | 出口条件                                           |
+| ------------- | ------------------------------------------------------------------------------------------------------ | -------------------------------------------------- |
+| M1 骨架       | 复制老服务 → 删 db/ORM/Paraformer 专属模块 → task_store + worker 重写（fakeredis 单测）→ 配置/端口改名 | CI/开发机单测绿（runtime mock + fakeredis）        |
+| M2 引擎接入   | 独立环境锁定（vllm 0.19.1 + FunASR commit）→ nano_runtime 五阶段 → GPU 冒烟                            | 目标机单文件全链路出 text+segments                 |
+| M3 契约与容错 | 时间戳偏移/降级、热词列表、language 映射、重试分类、续租/回收、429/TTL、/live /ready                   | 开发机多实例任务层验收 + 目标机回归对照/稳定性通过 |
+| M4 交付       | Dockerfile.gpu + compose（redis+实例×N+nginx）+ 离线 wheels/镜像 + 模型预热 + /metrics + 部署文档      | 内网离线一键起服务，ready 绿；单卡并发压测定值     |
 
 ---
 
