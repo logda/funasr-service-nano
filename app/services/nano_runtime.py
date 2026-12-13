@@ -131,6 +131,9 @@ _available = False
 _timestamp_available = True
 _engine_lock = threading.Lock()
 _vad_lock = threading.Lock()
+# vLLM 离线 LLM.generate 非线程安全：各调用共享同一请求/输出队列，并发进入会互相取走对方的输出
+# （条数错位 → IndexError / 串任务 / 卡死）。GPU 解码串行，下载/解码/VAD 仍在锁外并行。
+_generate_lock = threading.Lock()
 
 _SAMPLE_RATE = 16000
 
@@ -285,7 +288,8 @@ def transcribe_local(
     if hotwords:
         kwargs["hotwords"] = hotwords
     try:
-        results = engine.generate([w for _, _, w in segments], **kwargs)
+        with _generate_lock:
+            results = engine.generate([w for _, _, w in segments], **kwargs)
     except Exception as exc:
         raise EngineError(f"推理失败: {exc}") from exc
 

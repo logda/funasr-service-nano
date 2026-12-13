@@ -212,3 +212,33 @@ def test_concurrent_requests_independent(monkeypatch):
         outs = list(ex.map(lambda _: nano_runtime.transcribe_local("/tmp/c.wav"), range(2)))
     assert len(fake.calls) == 2  # 每次请求独立 generate
     assert outs[0] == outs[1] and outs[0]["text"] == "一致"
+
+
+def test_concurrent_generate_serialized(monkeypatch):
+    """vLLM 离线 LLM.generate 非线程安全（共享请求队列）：并发进入会串任务输出。"""
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    class _OverlapEngine:
+        def __init__(self):
+            self._guard = threading.Lock()
+            self.active = 0
+            self.max_active = 0
+
+        def generate(self, wavs, **kwargs):
+            with self._guard:
+                self.active += 1
+                self.max_active = max(self.max_active, self.active)
+            time.sleep(0.05)
+            with self._guard:
+                self.active -= 1
+            return [{"text": "x"} for _ in wavs]
+
+    wav = _wav(5)
+    fake = _OverlapEngine()
+    monkeypatch.setattr(nano_runtime, "_load_waveform", lambda p: wav)
+    monkeypatch.setattr(nano_runtime, "_get_engine", lambda: fake)
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        list(ex.map(lambda _: nano_runtime.transcribe_local("/tmp/c.wav"), range(4)))
+    assert fake.max_active == 1  # 同一时刻只允许一个 generate 在引擎内
