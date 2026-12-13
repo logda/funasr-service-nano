@@ -30,7 +30,7 @@ jobs:
         # 与 Dockerfile.gpu 同一做法：依赖版本与哈希取自 uv.lock，下载地址取自本工作流的源。
         run: |
           uv export --frozen --no-emit-project -o requirements-ci.txt
-          uv venv --python 3.12
+          uv venv --clear --python 3.12
           uv pip install --index-url "$PYPI_INDEX_URL" -r requirements-ci.txt
 
       - name: Run tests
