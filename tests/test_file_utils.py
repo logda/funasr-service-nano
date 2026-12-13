@@ -128,7 +128,10 @@ def test_allow_all_skips_ssrf_check(http_srv, monkeypatch):
     path = download_file(f"{http_srv}/ok.wav", "t-allow-all")
     with open(path, "rb") as f:
         assert f.read() == AUDIO
-    with pytest.raises(DownloadConnectionError):  # 10.0.0.1 不可达，但不再抛 SSRFBlocked
+    # 10.0.0.1 不可达，但不再抛 SSRFBlocked。不可达的表现随网络环境而异：
+    # 多数机器立即拒绝连接（DownloadConnectionError），GitHub 托管构建机则是一直连不上、
+    # 直到超时（DownloadTimeout），两种都说明请求确实发出去了。
+    with pytest.raises((DownloadConnectionError, DownloadTimeout)):
         download_file(f"{http_srv}/to-private", "t-allow-all-hop")
 
 
