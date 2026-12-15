@@ -283,3 +283,68 @@ def test_process_one_missing_uploaded_file_fails_without_retry(r, monkeypatch):
 
 def test_local_file_missing_not_retryable():
     assert not asr_worker._retryable(file_utils.LocalFileMissing("gone"))
+
+
+# ===== CAM++ 说话人分离：enable_speaker 透传与 "Speaker N" 映射 =====
+
+
+def test_process_one_with_speaker_diarization_formats_labels(r, monkeypatch, tmp_path):
+    downloaded = tmp_path / "dialog.wav"
+
+    def _download(url, task_uuid):
+        downloaded.write_bytes(b"fake")
+        return str(downloaded)
+
+    received = {}
+
+    def _transcribe(p, hotword=None, language=None, enable_speaker=False):
+        received["enable_speaker"] = enable_speaker
+        return {
+            "key": "dialog",
+            "text": "你好我是李雷",
+            "timestamp": [],
+            "sentence_info": [
+                {"text": "你好", "start": 0, "end": 1500, "timestamp": [], "spk": 0},
+                {"text": "我是李雷", "start": 2000, "end": 4000, "timestamp": [], "spk": 1},
+            ],
+        }
+
+    monkeypatch.setattr(asr_worker, "download_file", _download)
+    monkeypatch.setattr(asr_worker, "transcribe_local", _transcribe)
+    tid = _submit_claim(r, enable_speaker=True)
+    asr_worker.process_one(r, "inst-a", tid)
+    assert received["enable_speaker"] is True
+    res = json.loads(task_store.get(r, tid)["result"])
+    assert [s["speaker"] for s in res["segments"]] == ["Speaker 1", "Speaker 2"]
+    assert res["duration"] == pytest.approx(3.5)
+
+
+def test_process_one_legacy_hash_without_enable_speaker_keeps_null(r, monkeypatch, tmp_path):
+    """升级期存量任务：Hash 无 enable_speaker 键，且引擎返回旧格式 spk=0，仍不得误标 Speaker 1。"""
+    downloaded = tmp_path / "legacy.wav"
+    downloaded.write_bytes(b"fake")
+    monkeypatch.setattr(asr_worker, "download_file", lambda u, t: str(downloaded))
+    monkeypatch.setattr(asr_worker, "transcribe_local", lambda p, hotword=None, language=None: _NANO_OUT)
+    tid = _submit_claim(r)
+    r.hdel(task_store.task_key(tid), "enable_speaker")  # 模拟升级前存量任务
+    asr_worker.process_one(r, "inst-a", tid)
+    res = json.loads(task_store.get(r, tid)["result"])
+    assert [s["speaker"] for s in res["segments"]] == [None, None]
+
+
+def test_process_one_speaker_failure_is_retryable(r, monkeypatch, tmp_path):
+    from app.services.speaker_diarization import SpkEngineError
+
+    # nano_runtime 把 SpkEngineError 包装为 EngineError，worker 侧按可重试分类
+    monkeypatch.setattr(asr_worker, "download_file", lambda u, t: str(tmp_path / "a.wav"))
+
+    def _spk_fail(p, hotword=None, language=None, enable_speaker=False):
+        raise EngineError("说话人模型初始化失败: missing weights")
+
+    monkeypatch.setattr(asr_worker, "transcribe_local", _spk_fail)
+    tid = _submit_claim(r, enable_speaker=True)
+    asr_worker.process_one(r, "inst-a", tid)
+    h = task_store.get(r, tid)
+    assert h["status"] == "pending" and h["retry_count"] == "1"
+    assert "说话人模型初始化失败" in h["error"]
+    assert not issubclass(SpkEngineError, EngineError)  # 两层异常独立，由 runtime 转换

@@ -82,21 +82,22 @@ class _Heartbeat:
         self._thread.join(timeout=2)
 
 
-def _build_result(task_id: str, data: dict, language: str) -> dict:
-    """与老服务同构的 result，但 speaker 恒 None（Nano 无说话人分离）。"""
+def _build_result(task_id: str, data: dict, language: str, *, enable_speaker: bool = False) -> dict:
+    """与老服务同构的 result。speaker 仅在任务开启说话人分离且引擎给出 spk 时为 "Speaker N"，否则 None。"""
     segments = []
     total_duration = 0.0
     for i, s in enumerate(data.get("sentence_info", [])):
         start_sec = (s.get("start", 0) or 0) / 1000.0
         end_sec = (s.get("end", 0) or 0) / 1000.0
         total_duration += max(0.0, end_sec - start_sec)
+        spk = s.get("spk") if enable_speaker else None
         segments.append(
             {
                 "id": i,
                 "start": start_sec,
                 "end": end_sec,
                 "text": s.get("text", ""),
-                "speaker": None,
+                "speaker": f"Speaker {int(spk) + 1}" if spk is not None else None,
             }
         )
     return {
@@ -129,8 +130,18 @@ def process_one(client, instance_id: str, task_id: str) -> None:
             client.hset(task_store.task_key(task_id), "file_path", file_path)  # 观测用
         else:
             raise LocalFileMissing(f"audio file missing on this instance: {preplaced or '(none)'}")
-        data = transcribe_local(file_path, hotword=h.get("hotword") or None, language=h.get("language") or None)
-        result = _build_result(task_id, data, h.get("language", ""))
+        # 存量任务 Hash 无 enable_speaker 键 → 关闭；未开启时不传该参数，走原默认路径
+        enable_speaker = h.get("enable_speaker") == "1"
+        if enable_speaker:
+            data = transcribe_local(
+                file_path,
+                hotword=h.get("hotword") or None,
+                language=h.get("language") or None,
+                enable_speaker=True,
+            )
+        else:
+            data = transcribe_local(file_path, hotword=h.get("hotword") or None, language=h.get("language") or None)
+        result = _build_result(task_id, data, h.get("language", ""), enable_speaker=enable_speaker)
         if task_store.complete(client, task_id, result, msg_id=msg_id):
             TASKS_COMPLETED.inc()
             logger.info(f"[worker] task completed: {task_id}")

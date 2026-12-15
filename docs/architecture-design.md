@@ -26,8 +26,10 @@
 - **依赖不可调和**：老服务锁定 `funasr==1.3.1` + `torch==2.6.0`，且 runtime 内含
   针对 funasr 1.3.1/1.4.x 内部符号的 monkeypatch；Nano 要求新版 funasr + vLLM，
   官方文档明确禁止在已验证 FunASR 环境上原地升级。
-- **能力面不同**：Nano 无成熟说话人分离（官方 TODO），时间戳依赖 CTC 权重；
-  老服务的 diarization/字级时间戳契约无法被 Nano 平替，两服务是**并存路由**关系。
+- **能力面不同**：Nano 原生无说话人分离（官方 TODO），时间戳依赖 CTC 权重；
+  nano 服务的 diarization 靠按需挂载 CAM++ 补齐（见 §3.1 `enable_speaker`），
+  效果与老服务 Paraformer 版不等价，老服务的 diarization/字级时间戳契约不能被
+  Nano 完全平替，两服务仍是**并存路由**关系。
 - **资源画像不同**：0.8B 自回归模型需 GPU + vLLM 批处理，与老服务 CPU 可跑的
   非自回归串行 worker 不匹配。
 
@@ -60,7 +62,8 @@
 ### 1.4 非目标（本期不做）
 
 - 实时流式识别（`serve_realtime_ws.py` 场景）
-- 说话人分离（SPK 默认关闭；需要 diarization 的业务继续走老服务）
+- 说话人分离**默认路径**（`enable_speaker` 默认 false 时不加载 CAM++、不走 VAD；
+  显式开启时按需挂载 CAM++，见 §3.1；`SPK_ENABLED=false` 可整体关闭）
 - OpenAI Whisper 兼容同步接口（`/v1/audio/transcriptions`）
 - 多卡 Tensor Parallel（预留参数，单卡起步；横向扩展走多实例而非 TP）
 - 跨机部署 / Redis 高可用（哨兵/集群）：同机约束下不做，Redis 单点 + AOF 恢复
@@ -148,11 +151,13 @@ asr-service-nano/
 │   │   ├── security.py              # 原样复用
 │   │   └── logging.py               # 原样复用
 │   ├── schemas/asr.py               # SegmentItem.speaker 改 Optional；HealthResponse
-│   │                                #   增 timestamp_available ★
+│   │                                #   增 timestamp_available / speaker_available ★
 │   ├── services/
 │   │   ├── file_utils.py            # 复用 + 加固：大小上限/私网地址黑名单/重定向限制 ★
 │   │   ├── task_store.py            # 新写：Redis 任务层（Lua submit、状态迁移、
 │   │   │                            #   query 映射、TTL、回收），见 §4.5 ★
+│   │   ├── speaker_diarization.py   # 新写：标点切句 + 说话人归属（纯逻辑）、CAM++ 懒加载
+│   │   │                            #   与安全聚类（引擎层懒 import）★
 │   │   └── nano_runtime.py          # 新写，替换 funasr_runtime.py（与 v1.0 相同）★
 │   ├── workers/asr_worker.py        # 重写执行骨架：XREADGROUP 领取 + 线程池并发 +
 │   │                                #   reaper；删 DB 轮询/_run_async ★
@@ -162,7 +167,7 @@ asr-service-nano/
 │   ├── architecture-design.md       # 本文档
 │   └── api-design.md                # 接口契约（待同步 v2.0 增补）
 ├── scripts/
-│   └── download_models.py           # 下载 Nano(ModelScope) + fsmn-vad ★
+│   └── download_models.py           # 下载 Nano(ModelScope) + fsmn-vad + CAM++（--skip-spk 可跳过）★
 ├── tests/
 │   ├── conftest.py                  # fakeredis fixture + GPU 探测自动 skip（无 CUDA 环境
 │   │                                #   gpu 标记测试显示 skipped，不阻塞）★
@@ -185,7 +190,9 @@ asr-service-nano/
 ```
 
 **删除不移植**：`db/` 全部、`models/asr_task.py`（ORM 模型）、
-`funasr_runtime.py` 全部内容（monkeypatch、SeACo 热词截断、接缝修复、cam++/ct-punc）、
+`funasr_runtime.py` 全部内容（monkeypatch、SeACo 热词截断、接缝修复、ct-punc；
+cam++ 不移植老补丁 `test_spk_cluster_patch.py`，改为在 `speaker_diarization.py` 内
+以标签清洗复刻）、
 `Dockerfile.cpu`、`test_postprocess.py`、`test_spk_cluster_patch.py`。
 
 ---
@@ -271,8 +278,8 @@ def get_status() -> dict:
 
 | 字段                   | 老服务            | nano 服务                      | 处理                                                  |
 | ---------------------- | ----------------- | ------------------------------ | ----------------------------------------------------- |
-| `segments[].speaker`   | "Speaker 1/2/..." | 无 diarization                 | `Optional[str]=None`，恒 null；需说话人业务路由老服务 |
-| `segments[].start/end` | 句级（punc 切句） | VAD 段级（≤60s，通常更长）     | 语义不变粒度变粗，文档声明                            |
+| `segments[].speaker`   | "Speaker 1/2/..." | 默认 null；`enable_speaker=true` 时 "Speaker 1/2/..." | 按需开启 CAM++，开启时强制 VAD + 句级切分；`SPK_ENABLED=false` 时 400 |
+| `segments[].start/end` | 句级（punc 切句） | 默认 VAD 段级（≤60s）；开启说话人时 LLM 标点切句 | 语义不变粒度默认变粗，文档声明             |
 | 字级时间戳             | Paraformer 原生   | CTC 对齐；不可用降级段级       | API 层不暴露字级（与老服务一致），落结果 JSON 留存    |
 | `language` 回显        | 透传请求值        | 透传请求值（内部映射 zh→中文） | 不变                                                  |
 | `duration`             | Σ段时长           | Σ段时长                        | 不变                                                  |
@@ -383,8 +390,8 @@ worker 线程循环：
       Hash.file_path 非空且本实例可见 → 直接复用（直传文件，跳过下载）
       否则 download_file(file_url)     # 加固版，见 §4.7，回填 file_path
       两者都不成立 → LocalFileMissing，不可重试
-  → transcribe_local(path, hotword, language)
-  → 组装 segments（speaker=None，毫秒→秒，与老服务同构）
+  → transcribe_local(path, hotword, language, enable_speaker)
+  → 组装 segments（speaker 默认 None；开启时 "Speaker N"，毫秒→秒，与老服务同构）
   → complete(task_id, result)
   异常 → fail_or_retry(task_id, str(e), retryable=分类结果)
   finally → 清理：下载文件立即 remove_file；直传文件仅在任务已终态
@@ -561,8 +568,9 @@ services:
 - **必须用 ModelScope checkpoint**（`hub="ms"` 布局）。HF 版 `model.pt` 的
   CTC 权重不完整，FunASR 会禁用时间戳路径（上游修复跟踪 FunASR #3496）。
 - `scripts/download_models.py`：ModelScope snapshot 下载
-  `FunAudioLLM/Fun-ASR-Nano-2512`（固定 revision）+ `fsmn-vad`；
-  支持 `--local-dir` 离线拷贝模式。
+  `FunAudioLLM/Fun-ASR-Nano-2512`（固定 revision）+ `fsmn-vad`
+  + CAM++ `speech_campplus_sv_zh-cn_16k-common`（`--skip-spk` 跳过，`SPK_ENABLED=false`
+  部署可不下载）；支持 `--local-dir` 离线拷贝模式。
 - `Qwen3-0.6B/` 子目录只是 LLM 配置 + tokenizer，不可单独作为 model 路径；
   `Qwen3-0.6B-vllm/` 由预热生成（§7.1）。
 
@@ -573,7 +581,7 @@ services:
 | 端口     | 8001                                 | 8002 起（每实例 +1），可选 Nginx 统一入口 |
 | 状态存储 | asr_service.db（SQLite）             | Redis db0（老服务不碰）                   |
 | 设备     | CPU 可跑 / GPU                       | GPU 必须                                  |
-| 场景路由 | 说话人分离、精确句级时间戳、CPU 部署 | 方言/口音/抗噪/垂直术语、高吞吐批量       |
+| 场景路由 | 精确句级时间戳、CPU 部署、已验证的说话人分离 | 方言/口音/抗噪/垂直术语、高吞吐批量（说话人分离按需开启） |
 | compose  | docker-compose.gpu.yml               | 独立文件，可同机共存                      |
 
 老服务若同机占卡，nano 实例按 `CUDA_VISIBLE_DEVICES` 分卡；
@@ -691,7 +699,9 @@ services:
 
 ## 附录 B：明确不做/缓做
 
-- SPK：官方数据开启后 RTFx 102→46 且 Nano 上效果有限（#2944）；需要说话人的业务留在老服务。
+- SPK 默认关闭：官方数据开启后 RTFx 102→46 且 Nano 上效果有限（#2944）。本期改为
+  **按需开启**（`enable_speaker=true`，设计见 `superpowers/specs/2026-12-15-campp-speaker-diarization-design.md`）：
+  默认路径零开销，开启时 CAM++ 与 vLLM 并发、结果非老服务等价；对说话人准确性要求高的业务仍留在老服务。
 - 流式/partial 预览：本期离线文件转写不需要；未来如立项，评估 `serve_realtime_ws.py` 独立部署。
 - 原生 vllm serve（路径 B）：待出现"纯文本 + OpenAI 协议直连 + 推理服务独立扩缩容"需求时再评估。
 - 幂等提交（client_request_id）：上游超时重发会重复登记，缓做；

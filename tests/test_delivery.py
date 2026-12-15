@@ -37,6 +37,11 @@ def test_office_import_smoke_gate():
     assert '/app/.venv/bin/python -c "import docx, pptx, openpyxl"' in text
 
 
+def test_spk_cluster_import_smoke_gate():
+    text = DOCKERFILE.read_text()
+    assert "ClusterBackend" in text and "umap" in text
+
+
 def test_port_variable_in_cmd_and_healthcheck():
     text = DOCKERFILE.read_text()
     cmd = [ln for ln in text.splitlines() if ln.startswith("CMD")]

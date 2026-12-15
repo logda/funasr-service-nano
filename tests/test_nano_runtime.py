@@ -114,9 +114,11 @@ def test_assemble_result_shape():
     out = assemble_result("audio", segs)
     assert out["key"] == "audio" and out["text"] == "你好世界"
     assert out["timestamp"] == [[0, 500], [500, 2000]]
-    assert out["sentence_info"][1]["spk"] == 0
+    assert out["sentence_info"][1]["spk"] is None  # 未开启说话人分离：spk 不再硬编码 0
     assert out["sentence_info"][1]["start"] == 60000
     assert out["sentence_info"][0]["text"] == "你好"
+    tagged = assemble_result("k", [{"text": "甲", "start": 0, "end": 10, "timestamp": [], "spk": 1}])
+    assert tagged["sentence_info"][0]["spk"] == 1  # 开启时原样保留归一化后的说话人索引
 
 
 def test_ctc_degraded_empty_word_timestamps():
@@ -242,9 +244,17 @@ def test_get_status_shape(monkeypatch):
     monkeypatch.setattr(nano_runtime, "_get_engine", lambda: object())
     monkeypatch.setattr(nano_runtime, "_timestamp_available", True)
     status = nano_runtime.get_status()
-    assert set(status) == {"available", "model", "device", "hotword_supported", "timestamp_available"}
+    assert set(status) == {
+        "available",
+        "model",
+        "device",
+        "hotword_supported",
+        "timestamp_available",
+        "speaker_available",
+    }
     assert status["available"] is True and status["hotword_supported"] is True
     assert status["model"] == settings.NANO_MODEL
+    assert status["speaker_available"] is True  # SPK_ENABLED 默认开且未加载失败
 
 
 def test_concurrent_requests_independent(monkeypatch):
@@ -343,3 +353,154 @@ def test_status_unavailable_when_engine_dead(monkeypatch):
 
     monkeypatch.setattr(nano_runtime, "_get_engine", lambda: _Dead())
     assert nano_runtime.get_status()["available"] is False
+
+
+# ===== CAM++ 说话人分离：enable_speaker=True 强制 VAD + 双路并发 + 切句归属 =====
+
+
+def test_enable_speaker_forces_vad_on_short_audio_and_splits_sentences(monkeypatch):
+    from app.services import speaker_diarization as sd
+
+    wav = _wav(10)  # 10s 短音频（<= 60s）
+    vad_called = []
+
+    def _fake_vad(w):
+        vad_called.append(True)
+        return [(500, 9500, w[500 * 16 : 9500 * 16])]
+
+    fake = _FakeEngine(
+        [
+            {
+                "text": "你好！我是李雷。",
+                "timestamps": [
+                    {"token": "你", "start_time": 0.0, "end_time": 0.3},
+                    {"token": "好", "start_time": 0.3, "end_time": 0.8},
+                    {"token": "我", "start_time": 3.0, "end_time": 3.3},
+                    {"token": "是", "start_time": 3.3, "end_time": 3.6},
+                    {"token": "李", "start_time": 3.6, "end_time": 4.0},
+                    {"token": "雷", "start_time": 4.0, "end_time": 4.5},
+                ],
+            }
+        ]
+    )
+    monkeypatch.setattr(nano_runtime, "_load_waveform", lambda p: wav)
+    monkeypatch.setattr(nano_runtime, "_vad_segments", _fake_vad)
+    monkeypatch.setattr(nano_runtime, "_get_engine", lambda: fake)
+    monkeypatch.setattr(sd, "diarize_segments", lambda segs: [(0.5, 2.0, 0), (3.0, 6.0, 1)])
+
+    out = nano_runtime.transcribe_local("/tmp/dialog.wav", enable_speaker=True)
+    assert vad_called == [True]
+    assert [s["text"] for s in out["sentence_info"]] == ["你好！", "我是李雷。"]
+    assert [s["spk"] for s in out["sentence_info"]] == [0, 1]
+    # 字级时间戳随切句归属到各自片段并回加 VAD 偏移（500ms）
+    assert out["sentence_info"][0]["timestamp"] == [[500, 800], [800, 1300]]
+    assert out["timestamp"] == [[500, 800], [800, 1300], [3500, 3800], [3800, 4100], [4100, 4500], [4500, 5000]]
+    assert fake.calls[0]["n_wavs"] == 1
+
+
+def test_enable_speaker_runs_vllm_and_campp_concurrently(monkeypatch):
+    import threading
+
+    from app.services import speaker_diarization as sd
+
+    barrier = threading.Barrier(2, timeout=2)
+
+    class _BarrierEngine:
+        def generate(self, wavs, **kwargs):
+            barrier.wait()  # 若串行执行，此处会超时抛 BrokenBarrierError
+            return [{"text": "并发测试。", "timestamps": []}]
+
+    def _barrier_diarize(segs):
+        barrier.wait()
+        return [(0.0, 5.0, 0)]
+
+    monkeypatch.setattr(nano_runtime, "_load_waveform", lambda p: _wav(5))
+    monkeypatch.setattr(nano_runtime, "_vad_segments", lambda w: [(0, 5000, w)])
+    monkeypatch.setattr(nano_runtime, "_get_engine", lambda: _BarrierEngine())
+    monkeypatch.setattr(sd, "diarize_segments", _barrier_diarize)
+
+    out = nano_runtime.transcribe_local("/tmp/p.wav", enable_speaker=True)
+    assert out["sentence_info"][0]["spk"] == 0
+
+
+def test_enable_speaker_ctc_degraded_assigns_segment_level_speaker(monkeypatch):
+    from app.services import speaker_diarization as sd
+
+    fake = _FakeEngine([{"text": "第一句。第二句。"}])  # 无 CTC timestamps
+    monkeypatch.setattr(nano_runtime, "_load_waveform", lambda p: _wav(10))
+    monkeypatch.setattr(nano_runtime, "_vad_segments", lambda w: [(1000, 8000, w[: 7 * 16000])])
+    monkeypatch.setattr(nano_runtime, "_get_engine", lambda: fake)
+    monkeypatch.setattr(sd, "diarize_segments", lambda segs: [(1.0, 8.0, 2)])
+
+    out = nano_runtime.transcribe_local("/tmp/deg.wav", enable_speaker=True)
+    assert len(out["sentence_info"]) == 1  # 降级为 VAD 段级，不强拆
+    assert out["sentence_info"][0]["spk"] == 0  # 首次出现重编号为 0
+    assert out["sentence_info"][0]["timestamp"] == []
+
+
+def test_enable_speaker_error_converted_to_engine_error(monkeypatch):
+    from app.services import speaker_diarization as sd
+
+    fake = _FakeEngine([{"text": "好。"}])
+    monkeypatch.setattr(nano_runtime, "_load_waveform", lambda p: _wav(5))
+    monkeypatch.setattr(nano_runtime, "_vad_segments", lambda w: [(0, 5000, w)])
+    monkeypatch.setattr(nano_runtime, "_get_engine", lambda: fake)
+
+    def _fail(segs):
+        raise sd.SpkEngineError("cam++ boom")
+
+    monkeypatch.setattr(sd, "diarize_segments", _fail)
+    with pytest.raises(EngineError, match="cam\\+\\+ boom"):
+        nano_runtime.transcribe_local("/tmp/err.wav", enable_speaker=True)
+
+
+def test_enable_speaker_empty_vad_returns_empty_without_engine(monkeypatch):
+    from app.services import speaker_diarization as sd
+
+    def _no_engine():
+        raise AssertionError("纯静音不应触发引擎/声纹模型")
+
+    monkeypatch.setattr(nano_runtime, "_load_waveform", lambda p: _wav(5))
+    monkeypatch.setattr(nano_runtime, "_vad_segments", lambda w: [])
+    monkeypatch.setattr(nano_runtime, "_get_engine", _no_engine)
+    monkeypatch.setattr(sd, "diarize_segments", _no_engine)
+    out = nano_runtime.transcribe_local("/tmp/silent.wav", enable_speaker=True)
+    assert out == {"key": "silent", "text": "", "timestamp": [], "sentence_info": []}
+
+
+def test_default_path_never_touches_diarization(monkeypatch):
+    from app.services import speaker_diarization as sd
+
+    def _no_spk(*a, **k):
+        raise AssertionError("enable_speaker=False 不应触发 cam++")
+
+    monkeypatch.setattr(sd, "diarize_segments", _no_spk)
+    monkeypatch.setattr(sd, "split_segment_by_punctuation", _no_spk)
+    monkeypatch.setattr(nano_runtime, "_load_waveform", lambda p: _wav(90))
+    monkeypatch.setattr(
+        nano_runtime, "_vad_segments", lambda w: [(0, 30000, w[: 30 * 16000])]
+    )
+    fake = _FakeEngine([{"text": "多句。文本。", "timestamps": []}])
+    monkeypatch.setattr(nano_runtime, "_get_engine", lambda: fake)
+    out = nano_runtime.transcribe_local("/tmp/x.wav")
+    assert len(out["sentence_info"]) == 1  # VAD 段级，不二次切句
+    assert out["sentence_info"][0]["spk"] is None
+
+
+def test_get_status_speaker_available_without_loading_model(monkeypatch):
+    from app.services import speaker_diarization as sd
+
+    monkeypatch.setattr(nano_runtime, "_get_engine", lambda: object())
+    monkeypatch.setattr(sd, "_spk_model", None)
+    monkeypatch.setattr(sd, "_spk_load_failed", False)
+    monkeypatch.setattr(sd, "_build_spk_model", lambda: (_ for _ in ()).throw(AssertionError("冷加载")))
+
+    assert nano_runtime.get_status()["speaker_available"] is True
+    assert sd._spk_model is None  # /health 未触发 cam++ 加载
+
+    monkeypatch.setattr(sd, "_spk_load_failed", True)
+    assert nano_runtime.get_status()["speaker_available"] is False  # 加载失败如实反映
+
+    monkeypatch.setattr(sd, "_spk_load_failed", False)
+    monkeypatch.setattr(settings, "SPK_ENABLED", False)
+    assert nano_runtime.get_status()["speaker_available"] is False

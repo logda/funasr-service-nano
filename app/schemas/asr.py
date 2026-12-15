@@ -12,7 +12,7 @@ class SegmentItem(BaseModel):
     start: float
     end: float
     text: str
-    # nano 无 diarization，恒 null；需要说话人的业务路由老服务（api-design §6）
+    # 未开启 enable_speaker 时恒 null；开启时为 "Speaker 1" / "Speaker 2" ...（按首次出现顺序）
     speaker: Optional[str] = None
 
 
@@ -33,3 +33,5 @@ class HealthResponse(BaseModel):
     hotword_supported: bool = False
     # CTC 字级时间戳路径是否可用（架构 §8 风险 5）；增量可选字段，不破坏老下游解析
     timestamp_available: bool = True
+    # CAM++ 说话人分离是否可用（SPK_ENABLED 且未加载失败）；/health 不触发模型冷加载
+    speaker_available: bool = False

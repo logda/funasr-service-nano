@@ -2,7 +2,7 @@
 
 对外契约与老服务 funasr_runtime 同构（api-design §8）：
 - transcribe_local 返回 {key, text, timestamp, sentence_info}，时间单位毫秒；
-- get_status 返回 {available, model, device, hotword_supported, timestamp_available}。
+- get_status 返回 {available, model, device, hotword_supported, timestamp_available, speaker_available}。
 
 解码参数集中常量，API 层禁止透传覆盖（架构 §8 风险 1）。
 funasr/torch 全部懒 import：服务层/单测环境（Mac，无 CUDA）不触碰引擎依赖。
@@ -11,10 +11,12 @@ funasr/torch 全部懒 import：服务层/单测环境（Mac，无 CUDA）不触
 import logging
 import re
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Optional
 
 from app.core.config import settings
+from app.services import speaker_diarization
 
 logger = logging.getLogger(__name__)
 
@@ -98,7 +100,8 @@ def offset_timestamps(pairs: list[list[int]], offset_ms: int) -> list[list[int]]
 def assemble_result(key: str, segments: list[dict]) -> dict:
     """拼装与老服务同构的归一化 dict（架构 §4.1 阶段 5）。
 
-    segments 元素：{"text", "start"(ms), "end"(ms), "timestamp"(字级毫秒对，降级时 [])}。
+    segments 元素：{"text", "start"(ms), "end"(ms), "timestamp"(字级毫秒对，降级时 []), "spk"(可选)}。
+    未开启说话人分离时 spk 为 None；开启时为按首次出现顺序从 0 编号的 int。
     文本直接拼接，保留模型直出标点/空格，不做接缝修复（首版）。
     """
     sentence_info = []
@@ -111,7 +114,7 @@ def assemble_result(key: str, segments: list[dict]) -> dict:
                 "start": seg.get("start", 0),
                 "end": seg.get("end", 0),
                 "timestamp": ts,
-                "spk": 0,
+                "spk": seg.get("spk"),
             }
         )
         all_ts.extend(ts)
@@ -276,15 +279,20 @@ def _vad_segments(wav) -> list[tuple[int, int, "np.ndarray"]]:  # noqa: F821
 
 
 def transcribe_local(
-    file_path: str, hotword: Optional[str] = None, language: Optional[str] = None
+    file_path: str,
+    hotword: Optional[str] = None,
+    language: Optional[str] = None,
+    enable_speaker: bool = False,
 ) -> dict:
     """五阶段管线：加载重采样 → VAD 切段（短音频直通）→ 批量 generate → 偏移回加 → 归一化。
 
+    enable_speaker=True 时强制走 VAD（静音不进声纹提取），vLLM 解码与 CAM++ 声纹聚类并发执行，
+    再按句末标点 + CTC 字级时间戳二次切句并归属说话人（无时间戳时降级为 VAD 段级）。
     每次请求独立分段与 results，无请求级共享可变状态（架构 §8 风险 4）。
     """
     wav = _load_waveform(file_path)
     dur_ms = len(wav) * 1000 // _SAMPLE_RATE
-    if dur_ms <= settings.MAX_SEGMENT_SEC * 1000:
+    if not enable_speaker and dur_ms <= settings.MAX_SEGMENT_SEC * 1000:
         segments = [(0, dur_ms, wav)]  # 短音频直通，不付 VAD 开销
     else:
         segments = _vad_segments(wav)
@@ -303,30 +311,64 @@ def transcribe_local(
     hotwords = _resolve_hotword(hotword)
     if hotwords:
         kwargs["hotwords"] = hotwords
+
+    pool: Optional[ThreadPoolExecutor] = None
+    spk_future = None
+    sd_time_list = None
+    if enable_speaker:
+        # 单线程执行器：cam++（默认 CPU）与下方 GPU 上的 vLLM 解码并发
+        pool = ThreadPoolExecutor(max_workers=1)
+        spk_future = pool.submit(speaker_diarization.diarize_segments, segments)
     try:
-        # 每个请求带独立编号，多个 worker 线程可以同时调用
-        results = engine.generate([w for _, _, w in segments], **kwargs)
-    except TimeoutError as exc:
-        # 超时的请求已被中止；任务按可重试处理
-        raise EngineError("推理超时") from exc
-    except Exception as exc:
-        raise EngineError(f"推理失败: {exc}") from exc
+        try:
+            # 每个请求带独立编号，多个 worker 线程可以同时调用
+            results = engine.generate([w for _, _, w in segments], **kwargs)
+        except TimeoutError as exc:
+            # 超时的请求已被中止；任务按可重试处理
+            raise EngineError("推理超时") from exc
+        except Exception as exc:
+            raise EngineError(f"推理失败: {exc}") from exc
+        if spk_future is not None:
+            try:
+                sd_time_list = spk_future.result()
+            except speaker_diarization.SpkEngineError as exc:
+                raise EngineError(str(exc)) from exc
+    finally:
+        if pool is not None:
+            # 引擎失败时不等待 cam++ 收尾（不无谓阻塞任务重试）
+            pool.shutdown(wait=sd_time_list is not None, cancel_futures=True)
 
     segs = []
     for (start, end, _), res in zip(segments, results):
-        segs.append(
-            {
-                "text": res.get("text", ""),
-                "start": start,
-                "end": end,
-                "timestamp": word_timestamps_ms(res, start),
-            }
-        )
+        if enable_speaker:
+            segs.extend(
+                speaker_diarization.split_segment_by_punctuation(
+                    res.get("text", ""),
+                    start,
+                    end,
+                    res.get("timestamps"),
+                    timestamp_enabled=settings.TIMESTAMP_ENABLED,
+                )
+            )
+        else:
+            segs.append(
+                {
+                    "text": res.get("text", ""),
+                    "start": start,
+                    "end": end,
+                    "timestamp": word_timestamps_ms(res, start),
+                }
+            )
+    if enable_speaker:
+        speaker_diarization.assign_speakers(segs, sd_time_list)
     return assemble_result(key, segs)
 
 
 def get_status() -> dict:
-    """触发引擎加载（/ready 同一入口）；失败如实返回 available=False，不抛。"""
+    """触发引擎加载（/ready 同一入口）；失败如实返回 available=False，不抛。
+
+    speaker_available 只读配置与加载失败标记，绝不触发 cam++ 冷加载。
+    """
     try:
         engine = _get_engine()
         # 引擎子进程崩溃后引擎对象仍在，但已不可用
@@ -339,4 +381,5 @@ def get_status() -> dict:
         "device": settings.NANO_DEVICE,
         "hotword_supported": True,
         "timestamp_available": settings.TIMESTAMP_ENABLED and _timestamp_available,
+        "speaker_available": speaker_diarization.is_available(),
     }

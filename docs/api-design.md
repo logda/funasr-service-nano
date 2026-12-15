@@ -15,8 +15,8 @@
    下游只需改 Base URL + `model` 字段即可切换。
 2. **异步任务模型**：submit 只登记任务立即返回 `task_id`；
    识别由后台 worker 执行，客户端轮询 query 获取结果。
-3. **差异显式声明**：nano 无说话人分离（`speaker=null`）、段粒度为 VAD 段级
-   （≤60s），见 §6 差异对照表；需要这些能力的业务继续路由老服务。
+3. **差异显式声明**：说话人分离默认关闭（`speaker=null`，`enable_speaker=true` 时按需开启）、
+   段粒度默认为 VAD 段级（≤60s），见 §6 差异对照表。
 
 ### 1.2 端点清单
 
@@ -35,7 +35,8 @@
 
 - 实时流式识别（WebSocket）
 - OpenAI Whisper 兼容同步接口 `POST /v1/audio/transcriptions`
-- 说话人分离相关参数与输出
+- 跨音频声纹注册 / 真实身份识别、预设说话人数（`oracle_num`）参数、实时流式说话人分离
+  （单文件匿名 `Speaker N` 分离已按 `enable_speaker` 开启，见 §3.1）
 - 任务取消 / 任务列表 / 结果回调（webhook）
 
 ---
@@ -85,18 +86,21 @@ Authorization: Bearer <ASR_API_KEY>
 | `language` | string | 否 | `""` | 语言代码：`zh` / `en` / `ja` / `yue` / `ko` 等；空值 → 引擎 `auto` 自动检测。内部映射见 §3.4 |
 | `hotword` | string | 否 | `""` | 热词串，空格/逗号等多分隔符切分；空值回退 `DEFAULT_HOTWORDS`。清洗规则见 §3.5 |
 | `timestamp_granularities` | string[] | 否 | `[]` | 与老服务一致：仅登记，当前只支持段级输出；`word` 请求不会报错但不改变响应结构（字级时间戳在 runtime 内部产出，见 §6） |
+| `enable_speaker` | bool ★ 新增 | 否 | `false` | 开启 CAM++ 说话人分离：`segments[].speaker` 输出 `"Speaker 1"`、`"Speaker 2"` …（按首次出现顺序编号），并按句末标点 + CTC 字级时间戳切为句级片段。服务端 `SPK_ENABLED=false` 时返回 400（见下表）。开启后单任务耗时与内存上升（声纹提取默认跑 CPU，与 GPU 解码并发） |
 
-★ 与老服务的请求差异三处：`model` 变为可选且默认 `"fun-asr-nano"`；
+★ 与老服务的请求差异四处：`model` 变为可选且默认 `"fun-asr-nano"`；
 `language` 新增内部映射（对调用方透明）；`file_url` 由必填改为与新增的 `file` 二选一
-（老服务调用方只传 `file_url`，行为不变）。其余字段名、类型、默认值不变。
+（老服务调用方只传 `file_url`，行为不变）；新增 `enable_speaker`（默认关闭，老调用方不受影响）。
+其余字段名、类型、默认值不变。
 
-`file_url` / `file` 校验（★ 均先于落盘与任务登记，被拒绝的请求不产生任务记录、不留文件）：
+`file_url` / `file` / `enable_speaker` 校验（★ 均先于落盘与任务登记，被拒绝的请求不产生任务记录、不留文件）：
 
 | 情形 | HTTP | detail |
 |---|---|---|
 | 两者都未提供 | 400 | `Either file_url or file is required` |
 | 两者同时提供 | 400 | `Provide only one of file_url or file` |
 | `file` 超过 `MAX_UPLOAD_MB` | 413 | `Uploaded file exceeds MAX_UPLOAD_MB` |
+| `enable_speaker=true` 且服务端 `SPK_ENABLED=false` | 400 | `Speaker diarization is disabled on this service (SPK_ENABLED=false).` |
 
 直传文件扩展名取自上传文件名后缀并转小写；不符合 `^\.[a-z0-9]{1,8}$`
 （含路径穿越字符、无后缀、超长后缀）时统一回退 `.wav`。音频格式仍由引擎侧
@@ -185,6 +189,18 @@ curl -X POST "http://localhost:8002/v1/audio/transcriptions-asyn/submit" \
 # 用返回的 task_id 轮询（§4.5），期望 task_status=completed 且 text 非空
 ```
 
+★ 多人会议开启说话人分离（句级片段 + `"Speaker N"`）：
+
+```bash
+curl -X POST "http://localhost:8002/v1/audio/transcriptions-asyn/submit" \
+  -H "Authorization: Bearer $NANO_API_KEY" \
+  -F "file_url=https://intranet.example.com/audio/meeting_001.wav" \
+  -F "language=zh" \
+  -F "enable_speaker=true"
+
+# 期望 segments[].speaker 为 "Speaker 1" / "Speaker 2" ...（未传该字段时恒为 null）
+```
+
 ---
 
 ## 4. 查询任务
@@ -231,7 +247,7 @@ pending ──worker 领取──▶ processing ──成功──▶ completed�
 | `text` | string \| null | completed | 全文文本（各段拼接，保留模型直出标点/空格，不做接缝修复） |
 | `language` | string \| null | completed | 回显请求值（§3.4） |
 | `duration` | float \| null | completed | Σ各段时长（秒），非文件物理时长 |
-| `segments` | SegmentItem[] \| null | completed | 段级结果，见下表 |
+| `segments` | SegmentItem[] \| null | completed | 段级结果，见下表。未开启 `enable_speaker` 为 VAD 段级；开启后为句级（按句末标点 + 字级时间戳切分，无时间戳时降级为 VAD 段级） |
 | `error` | string \| null | failed | 失败原因（下载失败/引擎异常等异常消息） |
 
 SegmentItem：
@@ -242,7 +258,7 @@ SegmentItem：
 | `start` | float | 段起点，**秒**（runtime 内部毫秒 ÷1000，与老服务一致） |
 | `end` | float | 段终点，秒 |
 | `text` | string | 段文本 |
-| `speaker` | string \| null ★ | **恒为 `null`**（nano 无 diarization）。schema 由老服务的必填 `str` 改为 `Optional[str]=None`；下游解析必须容忍 null |
+| `speaker` | string \| null ★ | 未传 `enable_speaker`（默认）时**恒为 `null`**；`enable_speaker=true` 时为 `"Speaker 1"`、`"Speaker 2"` …（1-based，按音频中首次出现顺序编号，单文件内匿名，不做跨音频身份识别）。schema 由老服务的必填 `str` 改为 `Optional[str]=None`；下游解析必须容忍 null |
 
 ### 4.4 各状态响应示例
 
@@ -279,6 +295,23 @@ completed（HTTP 200）：
       "text": "今天我们讨论三个议题。",
       "speaker": null
     }
+  ]
+}
+```
+
+completed 且提交时 `enable_speaker=true`（★ 句级片段 + 说话人标签）：
+
+```json
+{
+  "task_id": "3f2b8c4e-9d1a-4f6b-8e2d-7c5a1b0f9e3d",
+  "task_status": "completed",
+  "text": "大家好，欢迎来到希壤元宇宙产品评审会。今天我们讨论三个议题。",
+  "language": "zh",
+  "duration": 18.42,
+  "segments": [
+    {"id": 0, "start": 0.32, "end": 2.10, "text": "大家好，", "speaker": "Speaker 1"},
+    {"id": 1, "start": 2.10, "end": 9.87, "text": "欢迎来到希壤元宇宙产品评审会。", "speaker": "Speaker 1"},
+    {"id": 2, "start": 10.15, "end": 18.74, "text": "今天我们讨论三个议题。", "speaker": "Speaker 2"}
   ]
 }
 ```
@@ -321,6 +354,7 @@ curl "http://localhost:8002/v1/audio/transcriptions-asyn/query?task_id=3f2b8c4e-
 | `device` | string | `cuda:0` |
 | `hotword_supported` | bool | 恒 `true` ★（老服务按模型条件判断） |
 | `timestamp_available` | bool ★ 新增 | CTC 字级时间戳路径是否可用。使用 HF checkpoint 或 `TIMESTAMP_ENABLED=false` 时为 `false`（架构 §8 风险 5） |
+| `speaker_available` | bool ★ 新增 | CAM++ 说话人分离是否可用：`SPK_ENABLED` 且未发生过模型加载失败。**本端点不触发 cam++ 冷加载**（首次 `enable_speaker=true` 任务执行时才懒加载）；加载失败后如实变为 `false` |
 
 ```json
 {
@@ -328,12 +362,13 @@ curl "http://localhost:8002/v1/audio/transcriptions-asyn/query?task_id=3f2b8c4e-
   "model": "FunAudioLLM/Fun-ASR-Nano-2512",
   "device": "cuda:0",
   "hotword_supported": true,
-  "timestamp_available": true
+  "timestamp_available": true,
+  "speaker_available": true
 }
 ```
 
-★ `timestamp_available` 为**新增可选字段**（默认 `true`），对老服务下游是
-纯增量，不破坏既有解析。编排探活只应依赖 `available`。
+★ `timestamp_available` / `speaker_available` 为**新增可选字段**（默认 `true` / `false`），
+对老服务下游是纯增量，不破坏既有解析。编排探活只应依赖 `available`。
 
 ### 5.2 GET /
 
@@ -356,11 +391,11 @@ curl "http://localhost:8002/v1/audio/transcriptions-asyn/query?task_id=3f2b8c4e-
 | 1 | Base URL / 端口 | `:8001` | `:8002` | 改配置 |
 | 2 | API Key | `ASR_API_KEY`（align） | 独立密钥 | 换密钥 |
 | 3 | `model` 字段 | 必填，老服务模型名 | 可选，默认/仅接受 `fun-asr-nano`，误投 400 | 改字段值 |
-| 4 | `segments[].speaker` | `"Speaker 1/2/..."` | 恒 `null` | 解析容忍 null；需说话人的业务路由老服务 |
-| 5 | 段粒度 | punc 切句（句级，较短） | VAD 段级（≤60s，通常更长） | 展示层如需细句需自行按标点二次切分 |
+| 4 | `segments[].speaker` | `"Speaker 1/2/..."` | 默认恒 `null`；`enable_speaker=true` 时同为 `"Speaker 1/2/..."`（按首次出现顺序） | 解析容忍 null；需说话人的请求加传 `enable_speaker=true`（服务端 `SPK_ENABLED=false` 时 400） |
+| 5 | 段粒度 | punc 切句（句级，较短） | 默认 VAD 段级（≤60s）；`enable_speaker=true` 时按 LLM 标点 + CTC 字级时间戳切为句级（无时间戳降级段级） | 展示层如需细句：传 `enable_speaker=true` 或自行按标点二次切分 |
 | 6 | 字级时间戳 | Paraformer 原生，稳定 | CTC 对齐；不可用时降级段级（`/health.timestamp_available=false`） | 依赖字级时间戳的业务先查 health 或路由老服务 |
 | 7 | `text` 标点/接缝 | ct-punc 补标点 + 接缝修复 | LLM 直出标点，段间不做接缝修复（首版） | 容忍段边界可能的重复字 |
-| 8 | `/health` | 4 字段 | +`timestamp_available`（增量可选） | 无需改动 |
+| 8 | `/health` | 4 字段 | +`timestamp_available`、+`speaker_available`（增量可选） | 无需改动 |
 | 9 | `language` / `duration` / 状态机 / 重试语义 | — | 完全一致 | 无需改动 |
 
 **API 层不暴露字级时间戳**：`TaskResult.segments` 结构与老服务同构，
@@ -379,6 +414,7 @@ runtime 产出的字级 `timestamp`（毫秒对）本期仅落库/日志留存�
 | 400 | submit | `model` 非 `fun-asr-nano` ★ | `Unsupported model 'xxx'. ...` |
 | 400 | submit | `file_url` 与 `file` 都未提供 ★ | `Either file_url or file is required` |
 | 400 | submit | `file_url` 与 `file` 同时提供 ★ | `Provide only one of file_url or file` |
+| 400 | submit | `enable_speaker=true` 且服务端 `SPK_ENABLED=false` ★ | `Speaker diarization is disabled on this service (SPK_ENABLED=false).` |
 | 400 | query | `task_id` 非 UUID 格式 | `Invalid task_id format` |
 | 401 | submit/query | Bearer 格式错误或密钥不匹配 | `Invalid API key` |
 | 404 | query | 任务不存在（含跨服务查 ID：nano 任务层独立，老服务 task_id 在此必 404；含终态 TTL 过期） | `Task not found` |
@@ -398,7 +434,7 @@ runtime 产出的字级 `timestamp`（毫秒对）本期仅落库/日志留存�
 |---|---|---|
 | 下载失败 | 超时（30s）/ 4xx / 5xx / DNS 解析失败 | 自动重试至 `max_retries=2` 后置 failed |
 | 音频不可解码 | ffmpeg 兜底后仍失败 | 同上（确定性失败也会耗尽重试，与老服务一致） |
-| 引擎异常 | CUDA OOM / 加载失败（`available=false`） | 同上 |
+| 引擎异常 | CUDA OOM / 加载失败（`available=false`）/ cam++ 说话人模型加载或推理失败（`enable_speaker=true` 时） | 同上 |
 | 重启中断 | `Interrupted by service restart; retry limit exhausted` | 不重试，直接 failed |
 | 直传文件缺失 ★ | `audio file missing on this instance: ...`（上传卷未共享或文件被外部清理） | 不重试，直接 failed；重新上传提交 |
 
@@ -418,6 +454,7 @@ def transcribe_local(
     file_path: str,
     hotword: str | None = None,
     language: str | None = None,   # ★ 新增第三参，worker 调用处透传
+    enable_speaker: bool = False,  # ★ 新增：开启 CAM++ 说话人分离（强制走 VAD）
 ) -> dict:
     """
     返回（时间单位毫秒，与老服务一致）：
@@ -427,14 +464,16 @@ def transcribe_local(
       "timestamp": [[start_ms, end_ms], ...],   # 字级；CTC 降级时为空列表
       "sentence_info": [
         {"text": str, "start": int, "end": int,
-         "timestamp": [[int, int], ...], "spk": 0},
+         "timestamp": [[int, int], ...], "spk": int | None},
         ...
       ],
     }
+    spk：enable_speaker=False 恒 None；True 时为按首次出现顺序从 0 编号的 int，
+    worker 层映射为 "Speaker {spk + 1}"。
     """
 
 def get_status() -> dict:
-    """{available, model, device, hotword_supported, timestamp_available}"""
+    """{available, model, device, hotword_supported, timestamp_available, speaker_available}"""
 ```
 
 约束（对应架构 §8 守护清单）：
@@ -458,8 +497,9 @@ def get_status() -> dict:
 3c. ★ 直传后任务登记失败（Redis 不可用 503 / 积压 429）→ 已落盘文件被删除；
 4. query 非法 UUID → 400；不存在 → 404；
 5. pending/processing/completed/failed 四态响应字段集与 §4.3 一致；
-6. completed 响应 `segments[].speaker` 为 `null` 且 schema 校验通过；
+6. completed 响应 `segments[].speaker` 为 `null` 且 schema 校验通过；★ `enable_speaker=true` 时 worker 把 `spk=0/1` 映射为 `"Speaker 1"/"Speaker 2"`，升级期存量任务（Hash 无该键、引擎返回旧格式 `spk=0`）仍为 `null`；
 7. `language` 回显请求原值（`zh` 而非 `中文`）；
-8. `/health` 含 `timestamp_available`，`available=false` 时 submit 仍 200
+8. `/health` 含 `timestamp_available` 与 `speaker_available`（且不触发 cam++ 冷加载），`available=false` 时 submit 仍 200
    （登记成功、任务后续走失败路径）；
+8a. ★ submit 默认落库 `enable_speaker="0"`、传 `true` 落库 `"1"`；`SPK_ENABLED=false` 时传 `true` → 400，无任务记录、无孤儿文件；
 9. 热词清洗：URL 词条丢弃、去重保序、超限截断（单测直接测清洗函数）。

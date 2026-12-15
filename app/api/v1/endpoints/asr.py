@@ -12,6 +12,7 @@ from typing import List, Optional
 import redis.exceptions
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
 
+from app.core.config import settings
 from app.core.metrics import PENDING_DEPTH, TASKS_SUBMITTED
 from app.core.security import verify_bearer
 from app.schemas.asr import HealthResponse, SubmitResponse, TaskResult
@@ -45,7 +46,7 @@ async def ready(request: Request):
 
 @router.get("/health", response_model=HealthResponse)
 async def health() -> HealthResponse:
-    """引擎状态（保留懒加载触发语义）；★ 增量字段 timestamp_available。"""
+    """引擎状态（保留懒加载触发语义）；★ 增量字段 timestamp_available / speaker_available（不触发 cam++）。"""
     return HealthResponse(**await asyncio.to_thread(get_status))
 
 
@@ -69,6 +70,8 @@ async def submit_transcription(
         "empty falls back to DEFAULT_HOTWORDS",
     ),
     timestamp_granularities: List[str] = Form([], description="Currently only 'segment' is supported"),
+    # ★ nano 新增：按需开启 CAM++ 说话人分离（segments[].speaker 输出 "Speaker N"）；SPK_ENABLED=false 时 400
+    enable_speaker: bool = Form(False, description="Enable CAM++ speaker diarization"),
     _token: str = Depends(verify_bearer),
 ) -> SubmitResponse:
     """Submit an asynchronous ASR task."""
@@ -80,6 +83,12 @@ async def submit_transcription(
                 f"Unsupported model '{model}'. This service only serves 'fun-asr-nano'; "
                 "route Paraformer/diarization tasks to asr-service-align (port 8001)."
             ),
+        )
+    if enable_speaker and not settings.SPK_ENABLED:
+        # 先于文件落盘与 Redis 登记：被拒不留孤儿文件与任务记录
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Speaker diarization is disabled on this service (SPK_ENABLED=false).",
         )
     if not file_url and file is None:
         raise HTTPException(
@@ -93,7 +102,8 @@ async def submit_transcription(
         )
     logger.info(
         f"[submit] file_url={file_url} upload={file is not None} model={model} "
-        f"response_format={response_format} language={language} hotword_chars={len(hotword or '')}"
+        f"response_format={response_format} language={language} hotword_chars={len(hotword or '')} "
+        f"enable_speaker={enable_speaker}"
     )
     fields = {
         "file_url": file_url,
@@ -101,6 +111,7 @@ async def submit_transcription(
         "response_format": response_format or "json",
         "language": language or "",
         "hotword": (hotword or "").strip(),
+        "enable_speaker": enable_speaker,
     }
     task_id: Optional[str] = None
     if file is not None:

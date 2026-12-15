@@ -34,3 +34,32 @@ def test_segment_speaker_optional():
 def test_health_timestamp_available_default():
     h = HealthResponse(available=True, model="m", device="cuda:0")
     assert h.timestamp_available is True
+
+
+def test_settings_spk_defaults():
+    s = Settings(_env_file=None)
+    assert s.SPK_ENABLED is True
+    assert s.FUNASR_SPK_MODEL == "iic/speech_campplus_sv_zh-cn_16k-common"
+    assert s.SPK_MODEL_REVISION == ""
+    assert s.SPK_DEVICE == "cpu"
+    assert s.SPK_MERGE_THR == 0.78
+
+
+def test_health_speaker_available_default():
+    h = HealthResponse(available=True, model="m", device="cuda:0")
+    assert h.speaker_available is False
+
+
+def test_download_models_verify_campp(tmp_path):
+    import pytest
+
+    from scripts import download_models as dm
+
+    spk_dir = tmp_path / "campp"
+    spk_dir.mkdir()
+    with pytest.raises(SystemExit):
+        dm._verify(spk_dir, dm.SPK_MODEL_ID)
+
+    (spk_dir / "configuration.json").write_text("{}")
+    (spk_dir / "campplus_cn_common.bin").write_bytes(b"weights")
+    dm._verify(spk_dir, dm.SPK_MODEL_ID)  # 不抛异常

@@ -65,6 +65,7 @@ def _submit_args(task_id: str, fields: dict) -> tuple[list, list]:
         "response_format": fields.get("response_format", "json"),
         "language": fields.get("language", ""),
         "hotword": fields.get("hotword", ""),
+        "enable_speaker": "1" if fields.get("enable_speaker") else "0",  # 存量任务缺键按 "0"
         "retry_count": "0",
         "max_retries": str(settings.MAX_RETRIES),
         "worker_id": "",

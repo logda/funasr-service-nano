@@ -46,6 +46,13 @@ class Settings(BaseSettings):
     # 默认值远大于单段正常耗时，留有余量，应在生产机观察后调整
     ENGINE_TIMEOUT_PER_SEGMENT_SEC: int = 60
 
+    # ===== CAM++ 说话人分离（按请求 enable_speaker 开启，默认不加载模型）=====
+    SPK_ENABLED: bool = True  # False 时拒绝 enable_speaker=true（HTTP 400）
+    FUNASR_SPK_MODEL: str = "iic/speech_campplus_sv_zh-cn_16k-common"  # 模型 ID 或本地子目录名
+    SPK_MODEL_REVISION: str = ""  # 固定 revision，离线部署可选填
+    SPK_DEVICE: str = "cpu"  # 默认 CPU 防抢占 vLLM 显存；富余时可改 cuda:0
+    SPK_MERGE_THR: float = 0.78  # 声纹聚类余弦合并阈值（与 FunASR serve_vllm.py 默认一致）
+
     # ===== 任务/热词/下载 =====
     # 每实例 worker 线程数；单卡建议 2~4 压测定
     # 不建议设得很大：同时进行的音频编码数量等于该值

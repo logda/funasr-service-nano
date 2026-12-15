@@ -47,6 +47,8 @@ RUN if ls wheels/*.whl >/dev/null 2>&1; then \
 # 构建期冒烟闸门：GPU 依赖确在 venv（vllm 仅查存在性，无 GPU 构建机不做重量级 import）
 RUN /app/.venv/bin/python -c "import funasr, torch, torchaudio; import importlib.util; assert importlib.util.find_spec('vllm'), 'vllm missing in venv'"
 RUN /app/.venv/bin/python -c "import docx, pptx, openpyxl"
+# 说话人分离聚类链路：scipy/sklearn/umap 由 FunASR 默认依赖带入，构建期钉住可 import
+RUN /app/.venv/bin/python -c "import scipy, sklearn, umap; from funasr.models.campplus.cluster_backend import ClusterBackend"
 
 COPY app/ ./app/
 COPY scripts/ ./scripts/

@@ -90,6 +90,14 @@ def test_submit_local_path_absent_stays_empty(r):
     assert h["file_path"] == ""  # file_url 任务无本地文件，worker 走下载
 
 
+def test_submit_stores_enable_speaker_flag(r):
+    tid_default = task_store.submit(r, {"file_url": "https://x/a.wav"})
+    assert task_store.get(r, tid_default)["enable_speaker"] == "0"
+
+    tid_on = task_store.submit(r, {"file_url": "https://x/b.wav", "enable_speaker": True})
+    assert task_store.get(r, tid_on)["enable_speaker"] == "1"
+
+
 def test_get_returns_hash(r):
     tid = task_store.submit(r, _fields())
     h = task_store.get(r, tid)

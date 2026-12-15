@@ -221,6 +221,67 @@ def test_health_has_timestamp_available(client):
     assert "timestamp_available" in body and "available" in body
 
 
+def test_submit_enable_speaker_stored_in_redis(client, auth_headers, fake_r):
+    resp = client.post(
+        SUBMIT,
+        data={"file_url": "https://x/a.wav", "enable_speaker": "true"},
+        headers=auth_headers,
+    )
+    assert resp.status_code == 200
+    h = task_store.get(fake_r, resp.json()["task_id"])
+    assert h["enable_speaker"] == "1"
+
+
+def test_submit_enable_speaker_default_off(client, auth_headers, fake_r):
+    resp = client.post(SUBMIT, data={"file_url": "https://x/a.wav"}, headers=auth_headers)
+    assert resp.status_code == 200
+    assert task_store.get(fake_r, resp.json()["task_id"])["enable_speaker"] == "0"
+
+
+def test_submit_enable_speaker_when_disabled_400_no_file_or_record(
+    client, auth_headers, fake_r, monkeypatch
+):
+    monkeypatch.setattr(settings, "SPK_ENABLED", False)
+    resp = client.post(
+        SUBMIT,
+        data={"enable_speaker": "true"},
+        files={"file": ("a.wav", AUDIO, "audio/wav")},
+        headers=auth_headers,
+    )
+    assert resp.status_code == 400
+    assert "SPK_ENABLED=false" in resp.json()["detail"]
+    assert fake_r.keys("task:*") == []
+    assert not os.path.exists(settings.UPLOAD_DIR)  # 校验先于落盘，无孤儿文件
+
+
+def test_submit_enable_speaker_disabled_still_accepted(client, auth_headers, fake_r):
+    """SPK_ENABLED=false 只拒绝显式开启的请求，默认请求不受影响。"""
+    resp = client.post(SUBMIT, data={"file_url": "https://x/a.wav"}, headers=auth_headers)
+    assert resp.status_code == 200
+    assert task_store.get(fake_r, resp.json()["task_id"])["enable_speaker"] == "0"
+
+
+def test_health_includes_speaker_available(client, monkeypatch):
+    from app.api.v1.endpoints import asr as asr_ep
+    from app.services import nano_runtime, speaker_diarization
+
+    monkeypatch.setattr(asr_ep, "get_status", nano_runtime.get_status)
+    monkeypatch.setattr(nano_runtime, "_get_engine", lambda: object())
+    monkeypatch.setattr(speaker_diarization, "_spk_model", None)
+    monkeypatch.setattr(speaker_diarization, "_spk_load_failed", False)
+    monkeypatch.setattr(
+        speaker_diarization,
+        "_build_spk_model",
+        lambda: (_ for _ in ()).throw(AssertionError("/health 不得触发 cam++ 冷加载")),
+    )
+    body = client.get("/health").json()
+    assert body["speaker_available"] is True
+    assert speaker_diarization._spk_model is None
+
+    monkeypatch.setattr(speaker_diarization, "_spk_load_failed", True)
+    assert client.get("/health").json()["speaker_available"] is False
+
+
 def test_submit_ok_when_engine_unavailable(client, auth_headers, monkeypatch):
     from app.api.v1.endpoints import asr as asr_ep
 
