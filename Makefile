@@ -104,45 +104,18 @@ DIST_DIR  ?= dist
 DIST_NAME := $(PROJECT_NAME)-$(IMAGE_TAG)
 DIST_ROOT := $(DIST_DIR)/$(DIST_NAME)
 DIST_TAR  := $(DIST_DIR)/$(DIST_NAME).tar.gz
+# 轻量包：不含镜像 tar 与 wheels，仅部署手册 + compose + deploy.sh
+LITE_NAME  := $(DIST_NAME)-deploy
+LITE_ROOT  := $(DIST_DIR)/$(LITE_NAME)
+LITE_TAR   := $(DIST_DIR)/$(LITE_NAME).tar.gz
 
-define DEPLOY_SH
-#!/usr/bin/env bash
-# 离线部署：目标机需已装 Docker、NVIDIA Container Toolkit 与 docker compose 插件
-set -euo pipefail
-cd "$$(dirname "$$0")"
-
-docker load -i image-$(IMAGE_TAG).tar.gz
-docker load -i redis-5.0-alpine.tar.gz
-test -f .env || cp .env.example .env   # 部署前请修改 ASR_API_KEY
-mkdir -p uploads/shared
-test -d models/FunAudioLLM || echo "警告: models/FunAudioLLM 不存在，请拷贝已预热的 Nano 模型（含 Qwen3-0.6B-vllm/）"
-test -d models/iic || echo "警告: models/iic 不存在，请拷贝 fsmn-vad 模型"
-NANO_IMAGE_TAG=$(IMAGE_TAG) docker compose -f docker-compose.gpu.yml up -d --no-build
-NANO_IMAGE_TAG=$(IMAGE_TAG) docker compose -f docker-compose.gpu.yml ps
-endef
-
-define PACKAGE_README
-# $(PROJECT_NAME) 离线交付包（$(IMAGE_TAG) / linux/amd64）
-
-## 内容清单
-- image-$(IMAGE_TAG).tar.gz：服务镜像（含全部 Python 依赖与构建期权重抽取）
-- redis-5.0-alpine.tar.gz：Redis 5.0 镜像（任务层唯一事实源）
-- wheels/：离线重建镜像所需轮子（可选，仅重建时用）
-- docker-compose.gpu.yml + deploy.sh：部署编排与一键脚本
-
-> 模型与源码不在包内：模型需单独拷贝到 models/（Nano 约 1.6GB + fsmn-vad，
-> 可运行 `make models` 下载后执行 `python scripts/preheat.py` 预热）。
-
-## 持久性承诺（架构 §1.5）
-- Redis AOF everysec：崩溃最多丢 1s 写入；在途任务由 reaper 回收重放。
-- redis-data 卷丢失 = 历史任务丢失，服务可空载重启，不影响新任务。
-- **禁止生产首启抽取 Qwen3-0.6B-vllm/**：模型卷必须已预热（多实例首启竞争写）。
-
-## 部署步骤
-1. 将本目录整体拷贝到目标机，拷贝已预热模型到 models/
-2. 修改 .env 中的 ASR_API_KEY（与老服务独立）
-3. 执行 ./deploy.sh（load 两个镜像 + compose up）
-4. 探活：curl http://localhost:8002/live；就绪：curl http://localhost:8002/ready
+# deploy/ 下的 deploy.sh 与 README.md 含 @IMAGE_NAME@ / @IMAGE_TAG@ 占位符，打包时替换为本次镜像。
+# 不在 Makefile 里内联多行脚本：GNU make 3.81（macOS 自带）会把展开后的多行 define 拆成多条 shell 命令。
+DEPLOY_SUBST := -e 's|@IMAGE_NAME@|$(IMAGE_NAME)|g' -e 's|@IMAGE_TAG@|$(IMAGE_TAG)|g'
+define deploy-files
+sed $(DEPLOY_SUBST) deploy/deploy.sh > "$(1)/deploy.sh"
+chmod +x "$(1)/deploy.sh"
+sed $(DEPLOY_SUBST) deploy/README.md > "$(1)/README.md"
 endef
 
 .PHONY: package
@@ -155,13 +128,22 @@ package: ## 离线交付包到 dist/（服务镜像 tar + redis 镜像 tar + whe
 	docker save redis:5.0-alpine | gzip > "$(DIST_ROOT)/redis-5.0-alpine.tar.gz"
 	if test -d wheels; then cp -R wheels "$(DIST_ROOT)/"; fi
 	cp .env.example docker-compose.gpu.yml "$(DIST_ROOT)/"
-	echo "$$DEPLOY_SH" > "$(DIST_ROOT)/deploy.sh"
-	chmod +x "$(DIST_ROOT)/deploy.sh"
-	echo "$$PACKAGE_README" > "$(DIST_ROOT)/README.md"
+	$(call deploy-files,$(DIST_ROOT))
 	tar -C "$(DIST_DIR)" -czf "$(DIST_TAR)" "$(DIST_NAME)"
 	rm -rf "$(DIST_ROOT)"
 	@echo "交付压缩包已生成: $(DIST_TAR)"
 	@du -sh "$(DIST_TAR)" | awk '{printf "  体积: %s\n", $$1}'
+
+.PHONY: package-lite
+package-lite: ## 轻量离线交付包到 dist/（仅部署手册 + compose + deploy.sh + .env.example，不含镜像与 wheels）
+	rm -rf "$(LITE_ROOT)"
+	mkdir -p "$(LITE_ROOT)"
+	cp .env.example docker-compose.gpu.yml "$(LITE_ROOT)/"
+	$(call deploy-files,$(LITE_ROOT))
+	tar -C "$(DIST_DIR)" -czf "$(LITE_TAR)" "$(LITE_NAME)"
+	rm -rf "$(LITE_ROOT)"
+	@echo "轻量交付包已生成: $(LITE_TAR)"
+	@du -sh "$(LITE_TAR)" | awk '{printf "  体积: %s\n", $$1}'
 
 ##@ 清理
 .PHONY: clean clean-models clean-dist clean-all

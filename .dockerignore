@@ -9,6 +9,7 @@ models
 uploads
 dist
 docs
+deploy
 tests
 .env
 *.db
