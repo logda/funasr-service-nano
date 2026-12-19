@@ -249,7 +249,8 @@ def _hard_cut(wav, start_ms: int, end_ms: int) -> list[tuple[int, int]]:
     """超长段兜底硬切：在 MAX_SEGMENT_SEC 边界前 1s 内找能量最低的 100ms 窗切在静音处。"""
     import numpy as np
 
-    max_len = settings.MAX_SEGMENT_SEC * _SAMPLE_RATE // 1000
+    # MAX_SEGMENT_SEC 单位是秒：秒 × 采样率即采样点数，不能再按毫秒除以 1000
+    max_len = settings.MAX_SEGMENT_SEC * _SAMPLE_RATE
     bounds = []
     pos = start_ms * _SAMPLE_RATE // 1000
     end = end_ms * _SAMPLE_RATE // 1000

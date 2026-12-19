@@ -218,6 +218,41 @@ def test_ctc_degraded_keeps_segment_times(monkeypatch):
     assert out["sentence_info"][1]["end"] == 90000
 
 
+# ===== 超长段硬切兜底：_hard_cut 真实执行（其余用例均 mock 掉 _vad_segments） =====
+
+
+def test_hard_cut_keeps_short_speech_whole():
+    # 4.6s 语音段远低于 60s 上限，不得被切分（回归：上限曾被误算成 60ms）
+    bounds = nano_runtime._hard_cut(np.ones(4600 * 16, dtype=np.float32), 0, 4600)
+    assert bounds == [(0, 4600)]
+
+
+def test_hard_cut_splits_overlong_segment_at_lowest_energy():
+    # 150s 连续语音，仅在 59.6s 处有 100ms 静音：应在静音处下刀，切成 3 段
+    wav = np.ones(150 * 16000, dtype=np.float32)
+    wav[953600:955200] = 0.0
+    bounds = nano_runtime._hard_cut(wav, 0, 150000)
+    assert bounds[0] == (0, 59600)
+    assert len(bounds) == 3
+    assert bounds[-1][1] == 150000
+    for (s, e), (next_s, _) in zip(bounds, bounds[1:]):
+        assert e == next_s  # 首尾相接，不丢音频
+    assert all(e - s <= 60000 for s, e in bounds)  # 每段不超过上限
+
+
+def test_vad_segments_does_not_shard_short_speech(monkeypatch):
+    class _FakeVad:
+        def generate(self, wav, **kwargs):
+            return [{"value": [[0, 4600]]}]
+
+    monkeypatch.setattr(nano_runtime, "_get_vad", lambda: _FakeVad())
+    wav = np.ones(4600 * 16, dtype=np.float32)
+    segments = nano_runtime._vad_segments(wav)
+    assert len(segments) == 1
+    assert segments[0][0] == 0 and segments[0][1] == 4600
+    assert len(segments[0][2]) == 4600 * 16
+
+
 def test_decode_error_typed(monkeypatch):
     def _bad(p):
         raise AudioDecodeError("cannot decode")
