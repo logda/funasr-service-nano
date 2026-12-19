@@ -2,13 +2,13 @@
 # 代码由 GitHub 通过 .github/workflows/sync-cnb.yml 单向同步到 CNB，CNB 收到 push / tag_push 后触发。
 # 文档：https://docs.cnb.cool/zh/build/configuration.html
 #
-# 触发规则（与 GitHub 侧一致）：
-#   - push main        -> 镜像 tag: latest, sha-<短 commit>
+# 触发规则（仅打 tag 时构建）：
+#   - push main        -> 不构建（代码仍同步，仅作只读镜像）
 #   - push v* tag      -> 镜像 tag: 与 tag 同名（如 v1.2.3）
 # 制品库：docker.cnb.cool/<repo-slug>/asr-service-nano（非同名制品）
 #   实际地址：docker.cnb.cool/logyida/asr-service-nano
 # 拉取：docker login docker.cnb.cool -u cnb -p <访问令牌>
-#       docker pull docker.cnb.cool/logyida/asr-service-nano:latest
+#       docker pull docker.cnb.cool/logyida/asr-service-nano:v1.2.3
 # PyPI 源：CNB 构建用腾讯云（UV_INDEX_URL），与 GitHub、本地开发各自独立，互不影响。
 
 # 构建脚本锚点：IMAGE_TAGS 为空格分隔的 tag 列表，一次构建打多个 tag。
@@ -26,24 +26,10 @@
     --push .
   echo "pushed ${IMAGE}:{${IMAGE_TAGS// /,}}"
 
-main:
-  push:
-    - services:
-        - docker            # dind：自动 docker login 到 CNB 制品库，无需手动配 token
-      runner:
-        tags: cnb:arch:amd64
-        cpus: 16            # 16 核 / 32GiB，装 torch+vllm 够用
-      env:
-        IMAGE_TAGS: latest sha-${CNB_COMMIT_SHORT}
-      stages:
-        - name: build and push (latest, sha-<commit>)
-          timeout: 2h       # 无输出超时随 timeout 变为 2h；首次构建较久
-          script: *build-script
-
 "v*":
   tag_push:
     - services:
-        - docker
+        - docker            # dind：自动 docker login 到 CNB 制品库，无需手动配 token
       runner:
         tags: cnb:arch:amd64
         cpus: 16
